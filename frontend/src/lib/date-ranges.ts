@@ -6,12 +6,12 @@ function formatLocalDate(value: Date) {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`
 }
 
-/** 本月：当月 1 日到今天（未来还没有数据，不把日期铺到月底） */
+/** 本月：当月 1 日到最后一天。 */
 export function monthRange(): DateRange {
   const now = new Date()
   const year = now.getFullYear()
   const month = String(now.getMonth() + 1).padStart(2, "0")
-  return { date_from: `${year}-${month}-01`, date_to: formatLocalDate(now) }
+  return { date_from: `${year}-${month}-01`, date_to: formatLocalDate(new Date(year, now.getMonth() + 1, 0)) }
 }
 
 export function weekRange(): DateRange {
@@ -38,9 +38,7 @@ export function yearRange(year = new Date().getFullYear()): DateRange {
 export function selectedMonthRange(value: string): DateRange | null {
   const [year, month] = value.split("-").map(Number)
   if (!year || !month) return null
-  const now = new Date()
-  const isCurrentMonth = year === now.getFullYear() && month === now.getMonth() + 1
-  const lastDay = isCurrentMonth ? now.getDate() : new Date(year, month, 0).getDate()
+  const lastDay = new Date(year, month, 0).getDate()
   return {
     date_from: `${year}-${String(month).padStart(2, "0")}-01`,
     date_to: `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`,

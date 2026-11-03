@@ -135,7 +135,7 @@ function coursePresetRange(preset: Exclude<CourseRangePreset, "custom">) {
   if (preset === "all") return { from: "", to: "" }
   const from = new Date(to.getFullYear(), to.getMonth(), to.getDate())
   if (preset === "week") from.setDate(from.getDate() - ((from.getDay() + 6) % 7))
-  if (preset === "month") from.setDate(1)
+  if (preset === "month") { from.setDate(1); to.setMonth(to.getMonth() + 1, 0) }
   if (preset === "year") from.setMonth(0, 1)
   return { from: formatDate(from), to: formatDate(to) }
 }

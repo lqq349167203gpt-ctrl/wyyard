@@ -1244,7 +1244,7 @@ Page({
     let from = '', to = ''
     if (key === 'today') { from = fmt(now); to = fmt(now) }
     else if (key === 'week') { const start = new Date(now); start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); from = fmt(start); to = fmt(now) }
-    else if (key === 'month') { from = fmt(new Date(now.getFullYear(), now.getMonth(), 1)); to = fmt(now) }
+    else if (key === 'month') { from = fmt(new Date(now.getFullYear(), now.getMonth(), 1)); to = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0)) }
     else if (key === 'year') { from = fmt(new Date(now.getFullYear(), 0, 1)); to = fmt(now) }
     this.setData({ rangePreset: key })
     this.setData({ rangePresetIndex: Math.max(0, this.data.rangePresets.findIndex(item => item.key === key)) })

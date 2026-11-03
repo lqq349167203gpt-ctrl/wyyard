@@ -240,7 +240,7 @@ function loadTrafficColumns(): TrafficColumnConfig[] {
 
 // 邀约到店列表的列：与引流列表设置独立
 const INVITE_COLUMN_DEFS: TrafficColumnDef[] = [
-  { key: "arrive_date", label: "到店日期", width: "w-[100px]", sortField: "arrive_date" },
+  { key: "arrive_date", label: "预计到店日期", width: "w-[100px]", sortField: "arrive_date" },
   { key: "name", label: "昵称", width: "w-[100px]", sortField: "name" },
   { key: "identity", label: "会员身份", width: "w-[160px]", sortField: "identity" },
   { key: "referrer", label: "引流人", width: "w-[76px]", sortField: "referrer", defaultVisible: false },

@@ -986,6 +986,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     start = query.date_from.isoformat() if query.date_from else "0001-01-01"
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     end = min(query.date_to or today, today).isoformat()
+    invite_end = (query.date_to or today).isoformat()
     if query.participant_history_organization_id:
         # 只查点击的用户与课程所属组织，累计口径不受下方列表的成交/拆分筛选影响。
         history_org = query.participant_history_organization_id
@@ -1321,10 +1322,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                 referrers = [name for name in referrers if name in member_names]
             if not referrers:
                 continue
-            # 引流人数按「引流时间」落在统计周期内才计入；未限定日期时全量纳入
-            referral_day = valid_day(getattr(customer, "referral_date", ""))
-            if not personal_scope and not referral_in_period(referral_day):
-                continue
+            # 邀约允许老客户；引流日期限制在引流分组阶段应用。
             counts = customer_products.get(customer.id, Counter())
             subtypes = customer_subtypes.get(customer.id, Counter())
             entry = {
@@ -1361,7 +1359,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         # 引流客户的邀约 / 取消邀约 / 到店 / 平均到店间隔：按统计区间，口径与客户详情一致
         referred_ids = {entry["id"] for entry in traffic_entries if entry.get("id")}
         basic_visits = visit_service.list_basic_visits(referred_ids)
-        visit_stats, first_arrival, arrival_details = _traffic_visit_stats(basic_visits, start, end)
+        visit_stats, first_arrival, arrival_details = _traffic_visit_stats(basic_visits, start, invite_end)
         # 参与活动：该客户在统计区间内到场参与的课程/活动场次
         activity_keys = defaultdict(list)
         for event in events:
@@ -1395,7 +1393,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         invite_visits_by_customer: dict[str, list[dict]] = defaultdict(list)
         for visit in basic_visits:
             day = valid_day(getattr(visit, "visit_date", ""))
-            if not day or not start <= day <= end:
+            if not day or not start <= day <= invite_end:
                 continue
             if getattr(visit, "cancelled", False):
                 status, status_label = "cancelled", "已取消"
@@ -1492,7 +1490,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             counter = Counter()
             seen = set()
             for entry in traffic_entries:
-                if personal_scope and not referral_in_period(entry["referral_date"]):
+                if not referral_in_period(entry["referral_date"]):
                     continue
                 if matched(entry, prefix):
                     for value in values_of(entry):
@@ -1564,26 +1562,22 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             return initiated, invited
 
         breakdown["traffic"] = []
-        if personal_scope:
-            breakdown["invite_traffic"] = []
+        breakdown["invite_traffic"] = []
         for name, _items in sorted(referred.items(), key=lambda pair: (-len(traffic_by_referrer.get(pair[0], [])), pair[0])):
             group = traffic_by_referrer.get(name)
             if not group:
                 continue
             initiated_count, invited_count = _visit_totals(group)
-            if personal_scope:
-                breakdown["invite_traffic"].append({"key": name, "label": name, "count": len(group), "customers": group,
-                                                    "initiated_count": initiated_count, "invite_count": invited_count})
-                group = [entry for entry in group if referral_in_period(entry["referral_date"])]
-                if not group:
-                    continue
-                initiated_count, invited_count = _visit_totals(group)
-            group_products = referrer_products[name]
-            if personal_scope:
-                group_products = Counter()
-                for entry in group:
-                    for product in entry["products"]:
-                        group_products[product["key"]] += product["count"]
+            breakdown["invite_traffic"].append({"key": name, "label": name, "count": len(group), "customers": group,
+                                                "initiated_count": initiated_count, "invite_count": invited_count})
+            group = [entry for entry in group if referral_in_period(entry["referral_date"])]
+            if not group:
+                continue
+            initiated_count, invited_count = _visit_totals(group)
+            group_products = Counter()
+            for entry in group:
+                for product in entry["products"]:
+                    group_products[product["key"]] += product["count"]
             breakdown["traffic"].append({
                 "key": name, "label": name, "count": len(group),
                 "deal_count": sum(item["deals"] for item in group),
@@ -1640,7 +1634,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         # 前端「列表设置」按这个决定哪些敏感列可以出现
         breakdown["traffic_profile_fields"] = allowed_profile_fields
         summary["引流人数"] = len({entry["id"] for entry in traffic_entries
-                                 if not personal_scope or referral_in_period(entry["referral_date"])})
+                                 if referral_in_period(entry["referral_date"])})
         summary["课程当日成交数"] = sum(c.get("same_day_deals", 0) for c in selected_courses)
         summary["课程关联成交数"] = sum(c.get("related_deals", 0) for c in selected_courses)
     if query.tab == "conversion":

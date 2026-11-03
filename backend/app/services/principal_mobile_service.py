@@ -181,10 +181,10 @@ def mobile_result(result: dict, query) -> dict:
         # 按天分页，含未到店和已取消；不按列表字段重排，避免把同一天拆开。
         rows = _arrival_date_groups(selected_customers(breakdown, picks, source="invite_traffic"))
     elif group == "invite_arrive":
-        rows = [row for row in selected_customers(breakdown, picks, source="invite_traffic") if int(row.get("arrive_count") or 0) > 0]
+        rows = [value for row in selected_customers(breakdown, picks, source="invite_traffic") if (value := invitation_customer(row))]
         if query.arrival_view == "date":
             rows = [{**row, "customer_id": row["id"], **record}
-                    for row in rows for record in row.get("arrival_records") or []]
+                    for row in rows for record in invitation_records(row)]
         else:
             rows = [{**row, "customer_id": row["id"]} for row in rows]
     elif group == "invite_initiated":
@@ -214,3 +214,16 @@ def mobile_result(result: dict, query) -> dict:
         mobile["detail_total"] = len(records)
     return {**result, "breakdown": compact_breakdown(breakdown), "items": rows, "total": total,
             "page": query.page, "mobile": mobile}
+
+
+def invitation_records(row):
+    """兼容旧统计缓存；新数据含该区间全部邀约状态。"""
+    return row.get("invite_visits", row.get("arrival_records", [])) or []
+
+
+def invitation_customer(row):
+    records = invitation_records(row)
+    if not records:
+        return None
+    first = min(records, key=lambda record: (record.get("arrive_date", ""), record.get("arrive_time", "")))
+    return {**row, **{key: value for key, value in first.items() if key != "id"}}

@@ -228,7 +228,7 @@ def export(data: PrincipalQuery, request: Request):
                   "items": items, "total": len(items)}
     elif data.export_view == "invite_arrivals":
         field_labels = {
-            "arrive_date": "到店日期", "name": "昵称", "identity": "会员身份", "referrer": "引流人",
+            "arrive_date": "预计到店日期", "name": "昵称", "identity": "会员身份", "referrer": "引流人",
             "referrer_handler": "承接人", "traffic_source": "流量来源",
             "tags": "客户标签", "deals": "交易笔数", "invite_count": "邀约次数", "cancel_count": "取消",
             "no_show_count": "未到场", "arrive_count": "已到场", "activity_count": "参与活动数",
@@ -246,12 +246,12 @@ def export(data: PrincipalQuery, request: Request):
         ids = data.export_customer_ids if data.export_customer_ids is not None else list(customers)
         items = []
         for customer_id in dict.fromkeys(ids):
-            customer = customers.get(customer_id)
-            if not customer or not customer.get("arrive_count"):
+            customer = principal_mobile_service.invitation_customer(customers.get(customer_id) or {})
+            if not customer:
                 continue
             base = {**customer, "tags": "、".join(customer.get("tags") or []), "details": []}
             if data.arrival_view in ("date", "date_group"):
-                items.extend({**base, **arrival} for arrival in customer.get("arrival_records", []))
+                items.extend({**base, **arrival} for arrival in principal_mobile_service.invitation_records(customer))
             else:
                 items.append(base)
         if data.arrival_view in ("date", "date_group"):

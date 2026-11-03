@@ -7,7 +7,7 @@ function pad(value) { return String(value).padStart(2, '0') }
 function fmt(date) { return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` }
 function monthRange() {
   const now = new Date()
-  return { from: fmt(new Date(now.getFullYear(), now.getMonth(), 1)), to: fmt(now) }
+  return { from: fmt(new Date(now.getFullYear(), now.getMonth(), 1)), to: fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0)) }
 }
 function dateText(value) {
   const parts = String(value || '').split('-')
@@ -220,7 +220,7 @@ Page({
     let to = ''
     if (key === 'today') { from = fmt(now); to = fmt(now) }
     else if (key === 'week') { const start = new Date(now); start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); from = fmt(start); to = fmt(now) }
-    else if (key === 'month') { from = fmt(new Date(now.getFullYear(), now.getMonth(), 1)); to = fmt(now) }
+    else if (key === 'month') { from = fmt(new Date(now.getFullYear(), now.getMonth(), 1)); to = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0)) }
     // 本年 / 全部：按核对起算日算（7月1日到今天），避免把不能核对的历史也算进来
     else if (key === 'year' || key === 'all') { from = this.data.lockStart; to = fmt(now) }
     this.setData({ timePreset: key, dateFrom: from, dateTo: to })

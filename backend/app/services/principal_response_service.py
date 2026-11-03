@@ -2,7 +2,13 @@
 
 from math import ceil
 
-from app.services.principal_mobile_service import _sort_value, selected_customers, traffic_quick_filter
+from app.services.principal_mobile_service import (
+    _sort_value,
+    invitation_customer,
+    invitation_records,
+    selected_customers,
+    traffic_quick_filter,
+)
 
 
 def sort_rows(rows: list[dict], field: str, order: str) -> list[dict]:
@@ -90,9 +96,9 @@ def detail_page(breakdown: dict, query) -> dict:
         if query.arrival_view == "date_group":
             rows = _arrival_date_groups(customers)
         else:
-            customers = [row for row in customers if row.get("arrive_count") or row.get("arrive_date")]
+            customers = [value for row in customers if (value := invitation_customer(row))]
             rows = ([{**row, **record, "id": row["id"], "arrival_id": record["id"]}
-                     for row in customers for record in row.get("arrival_records", [])]
+                     for row in customers for record in invitation_records(row)]
                     if query.arrival_view == "date" else customers)
     else:
         group = next((group for group in breakdown.get("invite_inviters", [])
