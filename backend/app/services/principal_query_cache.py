@@ -39,7 +39,13 @@ def query_result(request, query, *, first_traffic_page=False, customer_age=""):
     version = data_revision()
     roles = get_request_roles(request)
     permissions = position_edit_permission_service.get_permissions(roles)
-    criteria = query.model_dump(mode="json", exclude={
+    # 邀约人与引流人在明细阶段筛选，避免漏掉本期发起、跨期预约的记录。
+    analysis_query = query
+    if query.mobile_group in {"invite_arrive", "invite_initiated"}:
+        analysis_query = query.model_copy(update={"breakdown": [
+            pick for pick in query.breakdown if not pick.startswith(("inviter:", "traffic:"))
+        ]})
+    criteria = analysis_query.model_dump(mode="json", exclude={
         "page", "page_size", "log_analysis", "compact_overview", "overview_detail", "overview_detail_key",
         "participant_layout", "invite_view",
         "detail_picks", "detail_quick_filter", "detail_sort_by", "detail_sort_order", "arrival_view",
@@ -62,7 +68,7 @@ def query_result(request, query, *, first_traffic_page=False, customer_age=""):
             pending.wait()
             continue
         try:
-            result = principal_service.analyze(request, query, export=True, defer_participant_feedback=True)
+            result = principal_service.analyze(request, analysis_query, export=True, defer_participant_feedback=True)
             # 课程卡片只在本次分析时整理一次，后续翻页直接切片。
             if query.course_view == "participant" and not query.participant_history_organization_id:
                 result = {**result, "_participant_cards": principal_service.participant_course_cards(result["items"])}

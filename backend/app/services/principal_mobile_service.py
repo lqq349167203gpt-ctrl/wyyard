@@ -244,16 +244,11 @@ def mobile_result(result: dict, query) -> dict:
     mobile = overview_metrics(breakdown, picks, customers)
     group = query.mobile_group
     if group == "participation":
-        from app.services.principal_response_service import _participation_rows
-        from app.services.principal_service import _collate
+        from app.services.principal_response_service import detail_page
 
-        rows = sorted(_participation_rows(breakdown, query), key=lambda row: (-row["count"], _collate(row["name"]), row["id"]))
-        total = len(rows)
-        pages = max(1, ceil(total / query.page_size))
-        page = min(query.page, pages)
-        return {**result, "breakdown": compact_breakdown(breakdown),
-                "items": rows[(page - 1) * query.page_size:page * query.page_size], "total": total,
-                "page": page, "total_pages": pages, "mobile": mobile}
+        detail_query = query.model_copy(update={"overview_detail": "participation", "detail_picks": picks})
+        detail = detail_page(breakdown, detail_query)
+        return {**result, **detail, "breakdown": compact_breakdown(breakdown), "mobile": mobile}
     if group == "traffic":
         rows = traffic_quick_filter(customers, query.mobile_quick_filter)
     elif group == "invite_arrive" and query.arrival_view == "date_group":

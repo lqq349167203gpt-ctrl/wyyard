@@ -1,8 +1,11 @@
+from collections import OrderedDict
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from types import SimpleNamespace as NS
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from app.api import principal as principal_api
 from app.models.custom_analysis import AnalysisCondition
@@ -348,6 +351,56 @@ def test_all_referral_organization_keeps_courses_and_orders_scoped(monkeypatch):
         request, PrincipalQuery(tab="orders", organization_id="club", date_from=date(2026, 1, 1))
     )
     assert club["summary"]["交易笔数"] == 1
+
+
+def test_legacy_mobile_course_query_and_export_use_pc_default_organization(monkeypatch):
+    def request(source):
+        return Request({"type": "http", "headers": [(b"x-client-type", source.encode())],
+                        "state": {"user_id": "course-scope-test", "user_role": "超级管理员"}})
+
+    organizations = [NS(id="club", name="俱乐部", member_ids=[]), NS(id="tea", name="无忧茶苑", member_ids=[])]
+    permissions = {"principal_scope": "all", "customer_access": {"transaction_access": "summary"}}
+    courses = [
+        {"id": f"{org.id}:{i}", "date": "2026-01-05", "name": org.name, "type": "沙龙活动",
+         "organization": org.name, "organization_id": org.id, "hours": 1, "participant_ids": [], "participants": 0,
+         "service_owner_ids": []}
+        for org, count in zip(organizations, (2, 174), strict=True) for i in range(count)
+    ]
+    monkeypatch.setattr(service, "collect_data", lambda *_, **_options: (organizations, permissions, [], deepcopy(courses)))
+    monkeypatch.setattr(service, "scope", lambda _: (organizations, {}, permissions))
+    monkeypatch.setattr(service.upsell_config_service, "level_order", lambda: [])
+    monkeypatch.setattr(service.upsell_config_service, "rules_configured", lambda: False)
+    monkeypatch.setattr(principal_api.principal_query_cache, "_entries", OrderedDict())
+    monkeypatch.setattr(principal_api, "audit", lambda *_: None)
+    monkeypatch.setattr(principal_api, "_xlsx_response", lambda _sheet, _headers, rows, _name, **_: rows)
+    query = PrincipalQuery(tab="courses", date_from=date(2026, 1, 1), date_to=date(2026, 1, 31))
+    pc = principal_api.query(query.model_copy(update={"organization_id": "tea"}), request("pc"))
+    mobile = principal_api.query(query, request("miniprogram"))
+
+    assert pc["summary"]["课程数"] == mobile["summary"]["课程数"] == mobile["list_summary"]["课程数"] == 174
+    assert pc["items"] == mobile["items"]
+    overview = query.model_copy(update={"tab": "overview", "mobile_group": "traffic"})
+    assert principal_api.query(overview, request("miniprogram"))["summary"]["课程数"] == 174
+    assert len(principal_api.export(query, request("miniprogram"))) == 174
+    assert principal_api.query(query, request("pc"))["total"] == 176
+    club = query.model_copy(update={"organization_id": "club"})
+    assert principal_api.query(club, request("miniprogram"))["total"] == 2
+
+
+@pytest.mark.parametrize("group, tab", [
+    ("traffic", "overview"), ("invite_initiated", "overview"), ("invite_arrive", "overview"),
+    ("participation", "overview"), ("courses", "overview"), ("deals", "orders"),
+])
+def test_existing_mobile_requests_use_the_same_default_scope_across_all_cards(monkeypatch, group, tab):
+    request = NS(state=NS(), headers={"x-client-type": "miniprogram"})
+    orgs = [NS(id="club", name="俱乐部"), NS(id="tea", name="无忧茶院")]
+    monkeypatch.setattr(service, "scope", lambda _: (orgs, {}, {}))
+    query = PrincipalQuery(tab=tab, mobile_group=group, include_overview=(tab == "orders"))
+    assert principal_api._resolve_legacy_mobile_scope(query, request).organization_id == "tea"
+    explicit = query.model_copy(update={"organization_id": "club"})
+    assert principal_api._resolve_legacy_mobile_scope(explicit, request) == explicit
+    orgs.pop()
+    assert principal_api._resolve_legacy_mobile_scope(query, request).organization_id == ""
 
 
 def test_overview_referrals_use_all_customers_for_all_referral_organization(monkeypatch):

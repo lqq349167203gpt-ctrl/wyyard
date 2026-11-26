@@ -11,7 +11,7 @@ from openpyxl import load_workbook
 
 from app.api import principal as api
 from app.models.principal import PrincipalQuery
-from app.services.principal_export_service import export_filename
+from app.services.principal_export_service import export_filename, summary_rows
 
 
 @pytest.fixture
@@ -170,6 +170,20 @@ def test_empty_export_retains_zero_totals_and_detail_headers(client, export_data
     rows = list(load_workbook(BytesIO(response.content)).active.values)
     assert ("总数", "课程数", "0 场") in [row[:3] for row in rows]
     assert rows[-1][:2] == ("课程日期", "课程")
+
+
+def test_filtered_card_exports_use_the_same_totals_as_the_detail_panel(export_data):
+    result, _ = export_data
+    result["list_summary"] = {"课程数": 2, "课时数": 4, "服务总人数": 3, "服务人次": 6,
+                              "成交量": 2, "成交人数": 1, "升单人": 1}
+    result["breakdown"]["participation"]["totals"] = {"count": 1, "people": 1, "participant_count": 1, "participant_people": 1}
+    assert ["总数", "课程数", "2 场"] in summary_rows(result, PrincipalQuery(), "courses")
+    assert ["总数", "服务人数", "3 人"] in summary_rows(result, PrincipalQuery(), "courses")
+    assert ["总数", "成交量", "2 笔"] in summary_rows(result, PrincipalQuery(), "deals")
+    assert ["总数", "升单人数", "1 人"] in summary_rows(result, PrincipalQuery(), "deals")
+    assert ["总数", "活动参与", "1 次 · 1 人；案主 0 次 / 0 人；参与者 1 次 / 1 人"] in (
+        summary_rows(result, PrincipalQuery(), "participation")
+    )
 
 
 def test_non_card_export_keeps_original_first_row(client, export_data):

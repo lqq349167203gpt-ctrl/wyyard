@@ -46,6 +46,7 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
     if not group:
         return []
     summary = result.get("summary") or {}
+    scope = result.get("list_summary") or {}
     breakdown = result.get("breakdown") or {}
     rows = []
 
@@ -58,6 +59,15 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
 
     if group == "traffic":
         add("总数", "引流人数", summary.get("引流人数"), "人")
+        metrics = overview_metrics(breakdown, query.detail_picks or query.breakdown)
+        funnel = metrics["traffic_funnel"]
+        if metrics["traffic_count"]:
+            add("引流漏斗", "邀约数（含已取消与下月）", funnel["invited"], "人")
+            add("引流漏斗", "取消", funnel["cancelled"], "人")
+            add("引流漏斗", "下月", funnel["next_month"], "人")
+            for key, label in (("arrived", "实际到场数"), ("experience", "体验数"), ("conversion", "转化数"),
+                               ("upsell", "升单数"), ("repurchase", "复购数")):
+                add("引流漏斗", label, funnel[key], "人")
         options("引流人", breakdown.get("traffic"))
         filters = breakdown.get("traffic_filters") or {}
         for key, label in (("identity", "会员身份"), ("card_status", "当前卡次"), ("upsell", "升单情况"),
@@ -79,22 +89,31 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
         else:
             add("总数", "发起邀约数", metrics["initiated_times"], "次")
             add("总数", "本期总预约", metrics["invite"]["arrive_count"]["people"], "人")
-        for key, label in (("cancel_count", "取消"), ("no_show_count", "未到店"), ("arrive_count", "已到店")):
-            add("到店状态", label, metrics["invite"][key]["times"], "次")
-        for item in breakdown.get("invite_inviters") or []:
-            add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
+        if query.export_view != "invite_records":
+            for key, label in (("cancel_count", "取消"), ("no_show_count", "未到店"), ("arrive_count", "已到店")):
+                add("到店状态", label, metrics["invite"][key]["times"], "次")
+        if query.export_view == "invite_records" and query.invite_view == "arrive":
+            options("邀约人 · 预约", breakdown.get("booking_inviters"), "次")
+        else:
+            for item in breakdown.get("invite_inviters") or []:
+                add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
         for item in breakdown.get("invite_traffic", breakdown.get("traffic", [])):
             add("引流人 · 预约到访", item["label"], item.get("invite_count"), "次")
     elif group == "deals":
-        add("总数", "成交量", summary.get("交易笔数"), "笔")
-        add("总数", "总成交人数", summary.get("成交人数"), "人")
+        add("总数", "成交量", scope.get("成交量", summary.get("交易笔数")), "笔")
+        add("总数", "总成交人数", scope.get("成交人数", summary.get("成交人数")), "人")
+        if "升单人" in scope:
+            add("总数", "升单人数", scope["升单人"], "人")
         options("付费项目", breakdown.get("deals"), "笔")
         for product in breakdown.get("deals") or []:
             options(f"卡种 · {product['label']}", product.get("subtypes"), "笔")
         options("购买类型", breakdown.get("buys"), "笔")
     elif group == "courses":
-        add("总数", "课程数", summary.get("课程数"), "场")
-        add("总数", "课时数", summary.get("课时数"), "课时")
+        add("总数", "课程数", scope.get("课程数", summary.get("课程数")), "场")
+        add("总数", "课时数", scope.get("课时数", summary.get("课时数")), "课时")
+        for key, label, unit in (("服务总人数", "服务人数", "人"), ("服务人次", "服务人次", "人次")):
+            if key in scope:
+                add("总数", label, scope[key], unit)
 
         def course_options(category, items):
             for item in items or []:
@@ -117,7 +136,7 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
                         f"参与者 {item.get('participant_count') or 0} 次 / {item.get('participant_people') or 0} 人")
                 rows.append([category, item["label"], text])
 
-        participation_options("总数", [{"label": "活动参与", **participation.get("overall", {})}])
+        participation_options("总数", [{"label": "活动参与", **participation.get("totals", participation.get("overall", {}))}])
         participation_options("活动类型", participation.get("by_type"))
         for activity in participation.get("by_type") or []:
             participation_options(f"沙龙类型 · {activity['label']}", activity.get("subtypes"))

@@ -19,6 +19,7 @@ from app.services import (
     principal_service,
 )
 from app.services.storage import load_data, load_item, save_item
+from app.utils.default_organization import default_organization_id
 from app.utils.request_context import get_client_ip, get_client_source
 from app.utils.request_roles import get_request_roles
 
@@ -175,10 +176,24 @@ def rule_fields(request: Request):
     }
 
 
+def _resolve_legacy_mobile_scope(data: PrincipalQuery, request: Request) -> PrincipalQuery:
+    """旧小程序的空组织参数沿用 PC 经营概况默认范围。"""
+    overview = data.tab in {"overview", "courses"} or (data.tab == "orders" and data.include_overview)
+    if (not overview or data.scope_type != "organization" or data.organization_id
+            or data.participant_history_organization_id
+            or get_client_source(request) != "miniprogram"):
+        return data
+    organizations, _, permissions = principal_service.scope(request)
+    principal_service.require_statistics_view(permissions, "organization")
+    organization_id = default_organization_id(organizations)
+    return data.model_copy(update={"organization_id": organization_id}) if organization_id else data
+
+
 @router.post("/query")
 def query(data: PrincipalQuery, request: Request, first_traffic_page: bool = False,
           customer_age: Literal["", "invite", "participation"] = ""):
     try:
+        data = _resolve_legacy_mobile_scope(data, request)
         if first_traffic_page and data.tab == "overview" and data.compact_overview and not data.overview_detail and not data.mobile_group:
             result = principal_query_cache.query_result(request, data, first_traffic_page=True)
         elif customer_age and data.tab == "overview" and data.compact_overview and not data.overview_detail and not data.mobile_group:
@@ -213,8 +228,9 @@ def export(data: PrincipalQuery, request: Request):
     if export_group:
         data = data.model_copy(update={"include_overview": True,
                                       "tab": "orders" if export_group == "deals" else data.tab})
+    data = _resolve_legacy_mobile_scope(data, request)
     analysis_query = data
-    if data.export_view == "invite_records":
+    if data.export_view in {"invite_records", "invite_arrivals", "invite_initiated"}:
         analysis_query = data.model_copy(update={"breakdown": [
             pick for pick in data.breakdown if not pick.startswith(("inviter:", "traffic:"))
         ]})
@@ -278,8 +294,8 @@ def export(data: PrincipalQuery, request: Request):
         requested = data.export_columns or list(field_labels)
         fields = [(key, field_labels[key]) for key in requested
                   if key in field_labels and (key not in profile_fields or key in allowed_profile)]
-        customers = {customer["id"]: customer for customer in principal_mobile_service.selected_customers(
-            result.get("breakdown", {}), data.breakdown, source="invite_traffic") if customer.get("id")}
+        customers = {customer["id"]: customer for customer in principal_mobile_service._booking_customers(
+            result.get("breakdown", {}), data.breakdown) if customer.get("id")}
         ids = data.export_customer_ids if data.export_customer_ids is not None else list(customers)
         items = []
         for customer_id in dict.fromkeys(ids):
@@ -318,11 +334,8 @@ def export(data: PrincipalQuery, request: Request):
         }
         requested = data.export_columns or ["date", "visit_date", "name", "identity", "invite_count", "cancel_count", "no_show_count", "arrive_count", "arrive_inviter", "status_label"]
         fields = [(key, field_labels[key]) for key in requested if key in allowed_fields]
-        selected_inviters = {value.partition(":")[2] for value in data.breakdown if value.startswith("inviter:")}
         items = []
-        for group in result.get("breakdown", {}).get("invite_inviters", []):
-            if selected_inviters and group.get("key") not in selected_inviters:
-                continue
+        for group in principal_mobile_service._initiator_groups(result.get("breakdown", {}), data.breakdown):
             for record in group.get("records", []):
                 items.append({**record, "tags": "、".join(record.get("tags") or []), "details": []})
         if data.sort_by:
