@@ -95,12 +95,50 @@ def _small_customer(row: dict) -> dict:
             if key not in {"products", "subtypes", "upsell_levels", "arrival_records", "invite_visits", "inviters"}}
 
 
+def _booking_customers(breakdown: dict, picks: list[str]) -> list[dict]:
+    rows = selected_customers(breakdown, picks, source="invite_traffic")
+    inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
+    if not inviters:
+        return rows
+    matched = []
+    for row in rows:
+        if "invite_visits" not in row:
+            matched.append(row)
+            continue
+        records = [record for record in invitation_records(row)
+                   if (record.get("arrive_inviter") or "未配置") in inviters]
+        if not records:
+            continue
+        counts = Counter(record.get("status", "arrived") for record in records)
+        matched.append({**row, "invite_visits": records,
+                        "invite_count": len(records) - counts["cancelled"], "cancel_count": counts["cancelled"],
+                        "arrive_count": counts["arrived"], "no_show_count": counts["no_show"]})
+    return matched
+
+
+def _initiator_groups(breakdown: dict, picks: list[str]) -> list[dict]:
+    inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
+    groups = [group for group in (breakdown.get("invite_inviters") or []) if not inviters or group["key"] in inviters]
+    referrers = [pick for pick in picks if pick.startswith("traffic:")]
+    if not referrers:
+        return groups
+    customer_ids = {row["id"] for row in selected_customers(breakdown, referrers, source="invite_traffic")}
+    matched = []
+    for group in groups:
+        records = [record for record in (group.get("records") or []) if record.get("customer_id") in customer_ids]
+        if records:
+            counts = Counter(record.get("status") for record in records)
+            matched.append({**group, "records": records, "count": len({record["customer_id"] for record in records}),
+                            "initiated_count": len(records), "invite_count": len(records), "cancel_count": counts["cancelled"],
+                            "no_show_count": counts["no_show"], "arrive_count": counts["arrived"]})
+    return matched
+
+
 def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
     """两端卡片共用汇总，不要求浏览器下载客户全集来计算。"""
     if customers is None:
         customers = selected_customers(breakdown, picks)
-    invite_customers = selected_customers(breakdown, picks, source="invite_traffic") if "invite_traffic" in breakdown else customers
-    inviters = breakdown.get("invite_inviters") or []
+    invite_customers = _booking_customers(breakdown, picks) if "invite_traffic" in breakdown else customers
     products = Counter()
     levels = Counter()
     for customer in customers:
@@ -108,14 +146,11 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
             products[(product["key"], product["label"])] += int(product.get("count") or 0)
         for level in customer.get("upsell_levels") or []:
             levels[level["key"]] += 1
-    selected_inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
-    chosen_inviters = [item for item in inviters if not selected_inviters or item["key"] in selected_inviters]
-    selected_referrers = [pick for pick in picks if pick.startswith("traffic:")]
-    initiated_customer_ids = {row["id"] for row in selected_customers(breakdown, selected_referrers, source="invite_traffic")} if selected_referrers else None
+    chosen_inviters = _initiator_groups(breakdown, picks)
     initiated_records = [
         record for group in chosen_inviters
         for record in group.get("records") or []
-        if record.get("customer_id") and (initiated_customer_ids is None or record["customer_id"] in initiated_customer_ids)
+        if record.get("customer_id")
     ]
     referral_invited = sum(
         int(row.get("referral_invited_count", row.get("initiated_count", (row.get("invite_count") or 0) + (row.get("cancel_count") or 0))) or 0) > 0
@@ -153,7 +188,7 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
                   "people": sum(int(row.get(key) or 0) > 0 for row in invite_customers)}
             for key in ("invite_count", "cancel_count", "no_show_count", "arrive_count")
         },
-        "initiated_times": len(initiated_records) if selected_referrers else sum(int(group.get("initiated_count") or 0) for group in chosen_inviters),
+        "initiated_times": sum(int(group.get("initiated_count") or 0) for group in chosen_inviters),
         "initiated_people": len({record["customer_id"] for record in initiated_records}),
         "initiated_cancel_times": sum(record.get("status") == "cancelled" for record in initiated_records),
         "initiated_cancel_people": len({record["customer_id"] for record in initiated_records if record.get("status") == "cancelled"}),
@@ -161,10 +196,12 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
         "initiated_arrive_people": len({record["customer_id"] for record in initiated_records if record.get("status") == "arrived"}),
     }
     mobile["invite_total"] = sum(mobile["invite"][key]["times"] for key in ("cancel_count", "no_show_count", "arrive_count"))
-    mobile["invite_people"] = sum(int(row.get("invite_count") or 0) > 0 for row in invite_customers)
+    # 旧小程序直接读取 invite_total 和 invite_people，两者都覆盖全部预约状态。
+    mobile["invite_people"] = sum(any(int(row.get(key) or 0) > 0 for key in ("cancel_count", "no_show_count", "arrive_count"))
+                                  for row in invite_customers)
     mobile["invite"]["invited_count"] = {
         "times": mobile["invite_total"],
-        "people": sum(any(int(row.get(key) or 0) > 0 for key in ("cancel_count", "no_show_count", "arrive_count")) for row in invite_customers),
+        "people": mobile["invite_people"],
     }
     mobile["booking"] = {
         "people": mobile["invite"]["invited_count"]["people"],
@@ -172,16 +209,6 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
         "cancel_people": mobile["invite"]["cancel_count"]["people"],
         "cancel_times": mobile["invite"]["cancel_count"]["times"],
     }
-    if selected_inviters and any("invite_visits" in row for row in invite_customers):
-        records = [
-            (row["id"], record)
-            for row in invite_customers
-            for record in invitation_records(row)
-            if (record.get("arrive_inviter") or "未配置") in selected_inviters
-        ]
-        cancelled = [cid for cid, record in records if record.get("status") == "cancelled"]
-        mobile["booking"] = {"people": len({cid for cid, _ in records}), "times": len(records),
-                             "cancel_people": len(set(cancelled)), "cancel_times": len(cancelled)}
     return mobile
 
 
@@ -215,9 +242,6 @@ def mobile_result(result: dict, query) -> dict:
     picks = query.breakdown or []
     customers = selected_customers(breakdown, picks)
     mobile = overview_metrics(breakdown, picks, customers)
-    selected_inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
-    chosen_inviters = [item for item in breakdown.get("invite_inviters") or []
-                      if not selected_inviters or item["key"] in selected_inviters]
     group = query.mobile_group
     if group == "participation":
         from app.services.principal_response_service import _participation_rows
@@ -236,15 +260,16 @@ def mobile_result(result: dict, query) -> dict:
         from app.services.principal_response_service import _arrival_date_groups
 
         # 按天分页，含未到店和已取消；不按列表字段重排，避免把同一天拆开。
-        rows = _arrival_date_groups(selected_customers(breakdown, picks, source="invite_traffic"))
+        rows = _arrival_date_groups(_booking_customers(breakdown, picks))
     elif group == "invite_arrive":
-        rows = [value for row in selected_customers(breakdown, picks, source="invite_traffic") if (value := invitation_customer(row))]
+        rows = [value for row in _booking_customers(breakdown, picks) if (value := invitation_customer(row))]
         if query.arrival_view == "date":
             rows = [{**row, "customer_id": row["id"], **record}
                     for row in rows for record in invitation_records(row)]
         else:
             rows = [{**row, "customer_id": row["id"]} for row in rows]
     elif group == "invite_initiated":
+        chosen_inviters = _initiator_groups(breakdown, picks)
         rows = [{**item, "id": f"inviter:{item['key']}", "name": item["label"]} for item in chosen_inviters]
     else:
         rows = result.get("items") or []
