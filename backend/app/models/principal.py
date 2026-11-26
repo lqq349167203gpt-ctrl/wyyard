@@ -113,7 +113,7 @@ class PrincipalQuery(StrictBaseModel):
     # 只看某个客户的记录（列表里点「成交笔数」时用来取这个客户的全部成交）
     customer_id: str = Field(default="", max_length=64)
     # 引流客户导出：ID 仅用于收窄已授权结果及保持页面顺序，不作为数据来源。
-    export_view: Literal["", "traffic", "invite_initiated", "invite_arrivals"] = ""
+    export_view: Literal["", "traffic", "invite_initiated", "invite_arrivals", "invite_records"] = ""
     # 仅指定导出所属卡片；数量必须由服务端按当前权限和筛选计算。
     export_group: Literal["", "traffic", "invite", "participation", "courses", "deals"] = ""
     export_customer_ids: list[str] | None = Field(default=None, max_length=50000)
@@ -122,7 +122,7 @@ class PrincipalQuery(StrictBaseModel):
     arrival_view: Literal["customer", "date", "date_group"] = "customer"
     # PC 按需明细：旧端不传时保留完整响应；汇总与明细共用同一分析结果。
     compact_overview: bool = False
-    overview_detail: Literal["", "traffic", "invite_arrivals", "invite_initiated", "participation"] = ""
+    overview_detail: Literal["", "traffic", "invite_arrivals", "invite_initiated", "invite_records", "participation"] = ""
     overview_detail_key: str = Field(default="", max_length=80)
     detail_picks: list[str] = Field(default_factory=list, max_length=16)
     detail_quick_filter: str = Field(default="", max_length=80)

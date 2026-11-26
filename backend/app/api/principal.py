@@ -1,7 +1,9 @@
 import uuid
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg2.pool import PoolError
 
 from app.api.service_teacher_customers import _xlsx_response
 from app.middleware.jwt_auth import require_page_permission
@@ -17,6 +19,7 @@ from app.services import (
     principal_service,
 )
 from app.services.storage import load_data, load_item, save_item
+from app.utils.default_organization import default_organization_id
 from app.utils.request_context import get_client_ip, get_client_source
 from app.utils.request_roles import get_request_roles
 
@@ -134,7 +137,7 @@ def metadata(request: Request, lite: bool = False):
     if lite or "organization" not in scope_types:
         return {"organizations": [{"id": o.id, "name": o.name, "status": getattr(o, "status", "active")} for o in organizations],
                 "referrers": principal_service.permitted_referrers(request, organizations, customers, permissions),
-                "scope_types": scope_types,
+                "scope_types": scope_types, "invite_records_supported": True,
                 "scope": permissions["principal_scope"], "products": [], "activity_types": [],
                 "transaction_access": permissions["customer_access"]["transaction_access"],
                 "can_view_follow_up": customer_access_service.can_view_any_note(permissions=permissions["customer_access"])}
@@ -145,7 +148,7 @@ def metadata(request: Request, lite: bool = False):
         options.append({"key": key, "label": label, "subtypes": sorted({e["subtype"] for e in events if e["kind"] == "purchase" and e["product"] == key and e["subtype"]})})
     return {"organizations": [{"id": o.id, "name": o.name, "status": getattr(o, "status", "active")} for o in organizations],
             "referrers": principal_service.permitted_referrers(request, organizations, customers, permissions),
-            "scope_types": scope_types,
+            "scope_types": scope_types, "invite_records_supported": True,
             "scope": permissions["principal_scope"], "products": options,
             "transaction_access": permissions["customer_access"]["transaction_access"],
             "can_view_follow_up": customer_access_service.can_view_any_note(permissions=permissions["customer_access"]),
@@ -173,10 +176,33 @@ def rule_fields(request: Request):
     }
 
 
+def _resolve_legacy_mobile_scope(data: PrincipalQuery, request: Request) -> PrincipalQuery:
+    """旧小程序的空组织参数沿用 PC 经营概况默认范围。"""
+    overview = data.tab in {"overview", "courses"} or (data.tab == "orders" and data.include_overview)
+    if (not overview or data.scope_type != "organization" or data.organization_id
+            or data.participant_history_organization_id
+            or get_client_source(request) != "miniprogram"):
+        return data
+    organizations, _, permissions = principal_service.scope(request)
+    principal_service.require_statistics_view(permissions, "organization")
+    organization_id = default_organization_id(organizations)
+    return data.model_copy(update={"organization_id": organization_id}) if organization_id else data
+
+
 @router.post("/query")
-def query(data: PrincipalQuery, request: Request):
-    result = principal_query_cache.query_result(request, data)
-    if data.mobile_group:
+def query(data: PrincipalQuery, request: Request, first_traffic_page: bool = False,
+          customer_age: Literal["", "invite", "participation"] = ""):
+    try:
+        data = _resolve_legacy_mobile_scope(data, request)
+        if first_traffic_page and data.tab == "overview" and data.compact_overview and not data.overview_detail and not data.mobile_group:
+            result = principal_query_cache.query_result(request, data, first_traffic_page=True)
+        elif customer_age and data.tab == "overview" and data.compact_overview and not data.overview_detail and not data.mobile_group:
+            result = principal_query_cache.query_result(request, data, customer_age=customer_age)
+        else:
+            result = principal_query_cache.query_result(request, data)
+    except PoolError as error:
+        raise HTTPException(503, "统计服务暂时繁忙，请稍后重试") from error
+    if data.mobile_group and data.mobile_group != "traffic":
         result = principal_mobile_service.mobile_result(result, data)
     if data.tab == "conversion" and data.log_analysis:
         # 转化分析：只有主动点「查询」这次才写进「分析日志」（切 tab、翻页不记）
@@ -197,12 +223,18 @@ def query(data: PrincipalQuery, request: Request):
 @router.post("/export")
 def export(data: PrincipalQuery, request: Request):
     export_group = principal_export_service.export_group(data)
-    if data.export_view in ("traffic", "invite_initiated", "invite_arrivals"):
+    if data.export_view in ("traffic", "invite_initiated", "invite_arrivals", "invite_records"):
         data = data.model_copy(update={"tab": "overview"})
     if export_group:
         data = data.model_copy(update={"include_overview": True,
                                       "tab": "orders" if export_group == "deals" else data.tab})
-    result = principal_service.analyze(request, data, export=True)
+    data = _resolve_legacy_mobile_scope(data, request)
+    analysis_query = data
+    if data.export_view in {"invite_records", "invite_arrivals", "invite_initiated"}:
+        analysis_query = data.model_copy(update={"breakdown": [
+            pick for pick in data.breakdown if not pick.startswith(("inviter:", "traffic:"))
+        ]})
+    result = principal_service.analyze(request, analysis_query, export=True)
     if data.export_view == "traffic":
         fields = [
             ("name", "昵称"), ("referral_date", "引流日期"), ("referrer", "引流人"),
@@ -226,6 +258,27 @@ def export(data: PrincipalQuery, request: Request):
         items = principal_response_service.sort_rows(items, data.sort_by, data.sort_order)
         result = {**result, "columns": [{"key": key, "label": label} for key, label in fields],
                   "items": items, "total": len(items)}
+    elif data.export_view == "invite_records":
+        grouped = data.arrival_view == "customer"
+        labels = {
+            "date": "最近发起日期" if grouped else "发起日期",
+            "arrive_date": "预约到访日期", "arrive_time": "预约时间", "name": "昵称",
+            "identity": "会员身份", "arrive_inviter": "邀约人", "status_label": "预约状态",
+            "invite_count": "发起邀约次数" if data.invite_view == "initiated" else "本期预约次数",
+            "cancel_count": "取消次数", "no_show_count": "未到店次数", "arrive_count": "已到店次数",
+            "referrer": "引流人", "referrer_handler": "承接人", "traffic_source": "流量来源",
+            "tags": "客户标签", "deals": "交易笔数", "activity_count": "参与活动数",
+            "visit_interval": "平均到店间隔", "same_day_deals": "当日成交",
+        }
+        profile = {"visit_purpose": "到访目的", "trauma_history": "创伤经历", "current_block": "当下卡点",
+                   "work_info": "工作情况", "other_info": "其他信息"}
+        breakdown = result.get("breakdown", {})
+        labels.update({key: profile[key] for key in breakdown.get("traffic_profile_fields", []) if key in profile})
+        fields = [key for key in (data.export_columns or list(labels)) if key in labels]
+        records = principal_response_service.invite_record_rows(breakdown, data, data.detail_picks or data.breakdown)
+        items = principal_response_service.sort_rows(records, data.sort_by, data.sort_order)
+        result = {**result, "items": [{**row, "tags": "、".join(row.get("tags") or [])} for row in items],
+                  "columns": [{"key": key, "label": labels[key]} for key in fields], "total": len(items)}
     elif data.export_view == "invite_arrivals":
         field_labels = {
             "arrive_date": "预计到店日期", "name": "昵称", "identity": "会员身份", "referrer": "引流人",
@@ -241,8 +294,8 @@ def export(data: PrincipalQuery, request: Request):
         requested = data.export_columns or list(field_labels)
         fields = [(key, field_labels[key]) for key in requested
                   if key in field_labels and (key not in profile_fields or key in allowed_profile)]
-        customers = {customer["id"]: customer for customer in principal_mobile_service.selected_customers(
-            result.get("breakdown", {}), data.breakdown, source="invite_traffic") if customer.get("id")}
+        customers = {customer["id"]: customer for customer in principal_mobile_service._booking_customers(
+            result.get("breakdown", {}), data.breakdown) if customer.get("id")}
         ids = data.export_customer_ids if data.export_customer_ids is not None else list(customers)
         items = []
         for customer_id in dict.fromkeys(ids):
@@ -281,11 +334,8 @@ def export(data: PrincipalQuery, request: Request):
         }
         requested = data.export_columns or ["date", "visit_date", "name", "identity", "invite_count", "cancel_count", "no_show_count", "arrive_count", "arrive_inviter", "status_label"]
         fields = [(key, field_labels[key]) for key in requested if key in allowed_fields]
-        selected_inviters = {value.partition(":")[2] for value in data.breakdown if value.startswith("inviter:")}
         items = []
-        for group in result.get("breakdown", {}).get("invite_inviters", []):
-            if selected_inviters and group.get("key") not in selected_inviters:
-                continue
+        for group in principal_mobile_service._initiator_groups(result.get("breakdown", {}), data.breakdown):
             for record in group.get("records", []):
                 items.append({**record, "tags": "、".join(record.get("tags") or []), "details": []})
         if data.sort_by:
@@ -301,7 +351,7 @@ def export(data: PrincipalQuery, request: Request):
         result = {**result, "items": items, "total": len(items),
                   "columns": [{"key": key, "label": label} for key, label in fields]}
     columns = result["columns"]
-    include_details = data.export_view != "invite_arrivals" and not (data.tab in {"courses", "overview"} and data.course_view == "teacher_follow_up")
+    include_details = data.export_view not in {"invite_arrivals", "invite_records"} and not (data.tab in {"courses", "overview"} and data.course_view == "teacher_follow_up")
     rows = [[item.get(c["key"], "") for c in columns] + (["\n".join(item["details"])] if include_details else [])
             for item in result["items"]]
     # 阻止用户文本在 Excel 中成为公式。
