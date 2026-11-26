@@ -111,6 +111,8 @@ def classify_purchases(events: list[dict], rules: list[dict] | None = None) -> N
     customer_counts = defaultdict(int)
     achieved_stages = defaultdict(set)
     configured = course_rule_catalog.normalize_rules(list_rules() if rules is None else rules)
+    # 课程曾用名仅在本次分类内复用，下次查询重新读取最新目录。
+    class_subtypes = {}
     timeline = sorted(events, key=lambda item: (
         (item.get("deal_date") or "") if item.get("kind") == "coarse_usage" else item.get("date", ""),
         item.get("recorded_at", ""), item.get("id", ""),
@@ -124,7 +126,9 @@ def classify_purchases(events: list[dict], rules: list[dict] | None = None) -> N
         product, subtype, customer = event["product"], event.get("subtype") or "", event["customer_id"]
         event_kind = "attendance" if event.get("kind") == "attendance" else "purchase"
         if event_kind == "attendance" and product == "class":
-            subtype = course_rule_catalog.resolve_key("class:" + subtype).partition(":")[2]
+            if subtype not in class_subtypes:
+                class_subtypes[subtype] = course_rule_catalog.resolve_key("class:" + subtype).partition(":")[2]
+            subtype = class_subtypes[subtype]
         occurrence = counts[(customer, event_kind, product, subtype)] + 1
         matches = []
         for rule_index, rule in enumerate(configured):

@@ -7,6 +7,7 @@ from copy import deepcopy
 from types import SimpleNamespace as NS
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.middleware.course_deduction_consistency import CourseDeductionConsistencyMiddleware
@@ -156,6 +157,73 @@ def test_inviter_details_only_read_requested_person_and_sort_before_page():
     assert detail_page(result_fixture()["breakdown"], query)["total"] == 0
 
 
+def test_invite_record_views_use_their_own_dates_and_group_before_pagination():
+    from app.services.principal_response_service import invite_record_rows
+
+    november = "2026-11-09"
+    december = "2026-12-10"
+    breakdown = {
+        "invite_traffic": [{
+            "key": "甲", "label": "甲", "customers": [
+                {"id": "c1", "name": "同名", "inviters": ["接待甲", "接待乙"],
+                 "cancel_count": 1, "arrive_count": 1, "invite_visits": [
+                     {"id": "r1", "arrive_date": november, "arrive_inviter": "接待甲", "status": "arrived"},
+                     {"id": "r2", "arrive_date": november, "arrive_inviter": "接待乙", "status": "cancelled"},
+                 ]},
+                {"id": "c2", "name": "同名", "inviters": ["接待甲"], "no_show_count": 1,
+                 "invite_visits": [{"id": "r3", "arrive_date": november, "arrive_inviter": "接待甲", "status": "no_show"}]},
+            ],
+        }],
+        "invite_inviters": [{"key": "接待甲", "label": "接待甲", "initiated_count": 1, "records": [
+            {"id": "r4", "customer_id": "c1", "name": "同名", "date": november, "visit_date": december,
+             "arrive_inviter": "接待甲", "status": "no_show"},
+        ]}],
+    }
+    bookings = PrincipalQuery(overview_detail="invite_records", arrival_view="date", page_size=1)
+    assert detail_page(breakdown, bookings)["total"] == 3
+    initiated = bookings.model_copy(update={"invite_view": "initiated"})
+    assert [(row["id"], row["arrive_date"]) for row in invite_record_rows(breakdown, initiated, [])] == [("r4", december)]
+    people = bookings.model_copy(update={"arrival_view": "customer", "detail_sort_by": "invite_count", "detail_sort_order": "desc"})
+    grouped = detail_page(breakdown, people)
+    assert grouped["total"] == 2
+    assert (grouped["items"][0]["customer_id"], grouped["items"][0]["invite_count"], grouped["items"][0]["cancel_count"]) == ("c1", 2, 1)
+    filtered = bookings.model_copy(update={"detail_picks": ["inviter:接待乙"]})
+    assert [row["id"] for row in detail_page(breakdown, filtered)["items"]] == ["r2"]
+    assert overview_metrics(breakdown, [])["booking"] == {"people": 2, "times": 3, "cancel_people": 1, "cancel_times": 1}
+    assert overview_metrics(breakdown, ["inviter:接待乙"])["booking"] == {"people": 1, "times": 1, "cancel_people": 1, "cancel_times": 1}
+
+
+def test_customer_age_splits_each_record_at_creation_but_people_at_period_start(monkeypatch):
+    from app.services import visit_service
+    from app.services.principal_response_service import customer_age_stats
+
+    monkeypatch.setattr(visit_service, "first_arrival_dates", lambda _: {"c1": "2026-11-04"})
+    breakdown = {
+        "invite_traffic": [{"key": "甲", "label": "甲", "customers": [
+            {"id": "c1", "name": "客户", "invite_visits": [
+                {"id": "v1", "arrive_date": "2026-11-11", "date": "2026-11-04", "status": "arrived"},
+                {"id": "v2", "arrive_date": "2026-11-12", "date": "2026-11-04", "age_date": "2026-11-05", "status": "cancelled"},
+            ]},
+        ]}],
+        "invite_inviters": [{"key": "甲", "label": "甲", "records": [
+            {"id": "v1", "customer_id": "c1", "date": "2026-11-04", "status": "arrived"},
+            {"id": "v2", "customer_id": "c1", "date": "2026-11-04", "age_date": "2026-11-05", "status": "cancelled"},
+        ]}],
+        "participation": {"members": [{"id": "c1", "name": "客户", "activities": [
+            {"date": day, "name": "活动", "type": "活动", "role": role}
+            for day, role in (("2026-11-04", "案主"), ("2026-11-05", "参与者"))
+        ]}]},
+    }
+    query = PrincipalQuery(date_from="2026-11-01", date_to="2026-11-30")
+    expected = {"people": {"new": 1, "old": 0, "unknown": 0}, "times": {"new": 1, "old": 1, "unknown": 0}}
+    invites = customer_age_stats(breakdown, query, "invite")
+    for metrics in invites.values():
+        assert {key: metrics[key] for key in expected} == expected
+        assert metrics["cancel_people"] == {"new": 1, "old": 0, "unknown": 0}
+        assert metrics["cancel_times"] == {"new": 0, "old": 1, "unknown": 0}
+    assert customer_age_stats(breakdown, query, "participation") == {"participation": expected}
+
+
 @pytest.fixture
 def cached_analysis(monkeypatch):
     cache._entries.clear()
@@ -176,6 +244,28 @@ def request():
     return NS(state=NS(user_id="account", user_owner="老师甲", user_role="超级管理员"))
 
 
+def test_compact_overview_can_include_the_same_authorized_first_traffic_page(cached_analysis):
+    query = PrincipalQuery(compact_overview=True, page_size=10)
+    result = cache.query_result(request(), query, first_traffic_page=True)
+    expected = cache.query_result(request(), query.model_copy(update={"overview_detail": "traffic"}))
+    assert result["first_traffic_page"] == expected["overview_detail"]
+    assert len(result["first_traffic_page"]["items"]) == 10
+    assert len(cached_analysis) == 1
+    assert "first_traffic_page" not in cache.query_result(request(), query)
+
+
+def test_combined_traffic_view_keeps_pc_totals_and_first_page(cached_analysis):
+    page = cache.query_result(request(), PrincipalQuery(mobile_group="traffic", page_size=10))
+    overview = cache.query_result(request(), PrincipalQuery(compact_overview=True, page_size=10), first_traffic_page=True)
+    details = overview["first_traffic_page"]
+    assert page["mobile"] == overview["overview_metrics"]
+    assert page["breakdown"] == overview["breakdown"]
+    assert (page["page"], page["total"], page["total_pages"]) == (details["page"], details["total"], details["total_pages"])
+    assert [row["id"] for row in page["items"]] == [row["id"] for row in details["items"]]
+    assert page["items"][0]["tags"] == "关注"
+    assert "arrival_records" not in page["items"][0]
+
+
 def test_summary_and_detail_pages_reuse_analysis_without_changing_legacy_or_mobile(cached_analysis):
     compact = cache.query_result(request(), PrincipalQuery(compact_overview=True))
     assert "records" not in compact["breakdown"]["invite_inviters"][0]
@@ -189,7 +279,9 @@ def test_summary_and_detail_pages_reuse_analysis_without_changing_legacy_or_mobi
     assert filtered["overview_metrics"]["traffic_count"] == 0
     assert len(cached_analysis) == 1
     mobile = cache.query_result(request(), PrincipalQuery(compact_overview=True, mobile_group="traffic"))
-    assert mobile["breakdown"]["traffic"][0]["customers"][0]["arrival_records"]
+    assert mobile["total"] == 25 and len(mobile["items"]) == 20
+    assert "customers" not in mobile["breakdown"]["traffic"][0]
+    assert "arrival_records" not in mobile["items"][0]
 
 
 def test_participation_summary_and_paged_details_share_analysis(cached_analysis, monkeypatch):
@@ -238,6 +330,31 @@ def test_concurrent_identical_queries_share_one_calculation(cached_analysis, mon
     assert len(cached_analysis) == 1 and not cache._inflight
 
 
+def test_busy_statistics_rejects_new_analysis_then_allows_retry(cached_analysis, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(cache, "_MAX_INFLIGHT", 1)
+
+    def slow_analyze(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        return result_fixture()
+
+    monkeypatch.setattr(cache.principal_service, "analyze", slow_analyze)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(cache.query_result, request(), PrincipalQuery())
+        assert entered.wait(timeout=2)
+        other = PrincipalQuery(date_from="2026-11-01")
+        try:
+            with pytest.raises(HTTPException) as busy:
+                cache.query_result(request(), other)
+            assert busy.value.status_code == 503
+        finally:
+            release.set()
+        assert first.result(timeout=2)["summary"]["引流人数"] == 25
+    assert cache.query_result(request(), other)["summary"]["引流人数"] == 25
+
+
 def test_invalid_detail_and_mobile_modes_are_rejected():
     with pytest.raises(ValidationError, match="按需明细"):
         PrincipalQuery(overview_detail="traffic", tab="conversion")
@@ -279,6 +396,53 @@ def test_shared_metrics_preserve_customer_filtering_rates_and_deduplication():
     assert metrics["invite"]["invited_count"] == {"times": 6, "people": 1}
     assert overview_metrics(full, [])["initiated_people"] == 5  # 多位邀约人邀约同一客户仍只记一人
     assert overview_metrics(full, ["inviter:老师丙"])["initiated_people"] == 1
+
+
+def test_referral_funnel_counts_next_month_invites_excludes_cancelled_from_effective_and_filters():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.services.principal_mobile_service import traffic_quick_filter
+    from app.services.principal_service import _referral_visit_stats
+
+    visits = [
+        SimpleNamespace(customer_id="c0", visit_date="2026-12-05", cancelled=False, arrived=False),
+        SimpleNamespace(customer_id="c0", visit_date="2026-12-06", cancelled=False, arrived=False),
+        SimpleNamespace(customer_id="c1", visit_date="2026-11-18", cancelled=True, arrived=False),
+        SimpleNamespace(customer_id="c1", visit_date="2026-12-18", cancelled=True, arrived=False),
+        SimpleNamespace(customer_id="c2", visit_date="2026-11-10", cancelled=False, arrived=True),
+        SimpleNamespace(customer_id="c2", visit_date="2026-11-20", cancelled=False, arrived=True),
+        SimpleNamespace(customer_id="c2", visit_date="2027-01-20", cancelled=False, arrived=False),
+        SimpleNamespace(customer_id="c3", visit_date="2026-10-28", cancelled=False, arrived=True),
+    ]
+    stats = _referral_visit_stats(visits, "2026-11-01", date(2026, 11, 30))
+    assert stats["c0"] == {"invited": 2, "effective_invited": 2, "arrived": 0, "cancelled": 0, "next_month": 2}
+    assert stats["c1"] == {"invited": 2, "effective_invited": 0, "arrived": 0, "cancelled": 2, "next_month": 0}
+    assert stats["c2"] == {"invited": 3, "effective_invited": 3, "arrived": 2, "cancelled": 0, "next_month": 0}
+    assert "c3" not in stats
+    assert _referral_visit_stats(visits, "2026-12-01", date(2026, 12, 31))["c2"]["next_month"] == 1
+
+    customers = [
+        {"id": "c0", "name": "客户0", "referrer": "老师甲",
+         "upsell_levels": [{"key": "experience"}]},
+        {"id": "c1", "name": "客户1", "referrer": "老师甲",
+         "upsell_levels": [{"key": "conversion"}, {"key": "upsell"}]},
+        {"id": "c2", "name": "客户2", "referrer": "老师甲",
+         "upsell_levels": [{"key": "experience"}, {"key": "conversion"}, {"key": "upsell"}, {"key": "repurchase"}]},
+        {"id": "c3", "name": "客户3", "referrer": "老师甲",
+         "upsell_levels": []},
+    ]
+    for row in customers:
+        row.update({f"referral_{key}_count": value for key, value in stats.get(row["id"], {}).items()})
+    breakdown = {"purchase_rules_configured": True, "traffic": [{"key": "老师甲", "label": "老师甲", "count": 4, "customers": customers}]}
+    funnel = overview_metrics(breakdown, [])["traffic_funnel"]
+    assert funnel == {
+        "invited": 3, "effective_invited": 2, "arrived": 1, "cancelled": 1, "next_month": 1,
+        "experience": 2, "conversion": 2, "upsell": 2, "repurchase": 1,
+    }
+    assert [row["id"] for row in traffic_quick_filter(customers, "referral_invited")] == ["c0", "c1", "c2"]
+    assert [row["id"] for row in traffic_quick_filter(customers, "referral_arrived")] == ["c2"]
+    assert [row["id"] for row in traffic_quick_filter(customers, "stage:repurchase")] == ["c2"]
 
 
 @pytest.mark.parametrize("options", [

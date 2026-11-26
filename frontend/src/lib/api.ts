@@ -46,13 +46,13 @@ export interface ConversionRule {
   date_to: string
 }
 export interface PrincipalQuery {
-  export_view?: "" | "traffic" | "invite_initiated" | "invite_arrivals"
+  export_view?: "" | "traffic" | "invite_initiated" | "invite_arrivals" | "invite_records"
   export_group?: "" | "traffic" | "invite" | "participation" | "courses" | "deals"
   export_customer_ids?: string[]
   export_columns?: string[]
   arrival_view?: "customer" | "date" | "date_group"
   compact_overview?: boolean
-  overview_detail?: "" | "traffic" | "invite_arrivals" | "invite_initiated" | "participation"
+  overview_detail?: "" | "traffic" | "invite_arrivals" | "invite_initiated" | "invite_records" | "participation"
   overview_detail_key?: string
   detail_picks?: string[]
   detail_quick_filter?: string
@@ -93,6 +93,7 @@ export interface PrincipalQuery {
 }
 export interface PrincipalOption { key: string; label: string; subtypes: string[] }
 export interface PrincipalMetadata {
+  invite_records_supported?: boolean
   scope_types?: ("organization" | "person")[]
   organizations: { id: string; name: string; status?: "active" | "archived" }[]
   referrers?: { id: string; name: string; count: number }[]
@@ -165,7 +166,19 @@ export interface PrincipalBreakdownCustomer {
   /** 到店当天成交笔数 */
   same_day_deals?: number
   /** 统计区间内每次实际到店的记录，用于逐次展示和导出 */
-  arrival_records?: Array<{ id: string; arrive_date: string; arrive_time: string; needs: string; arrive_inviter: string; same_day_deals: number }>
+  arrival_records?: PrincipalVisitRecord[]
+  invite_visits?: PrincipalVisitRecord[]
+}
+export interface PrincipalVisitRecord {
+  id: string
+  date?: string
+  arrive_date: string
+  arrive_time: string
+  arrive_inviter: string
+  same_day_deals?: number
+  needs?: string
+  status?: "cancelled" | "no_show" | "arrived" | "scheduled"
+  status_label?: string
 }
 export interface PrincipalBreakdownItem {
   key: string
@@ -206,7 +219,8 @@ export interface PrincipalParticipationMember {
   count: number
   owner_count: number
   participant_count: number
-  activities: Array<{ date: string; name: string; type: string; subtype: string; teachers: string; role: "案主" | "参与者" }>
+  activities: Array<{ date: string; name: string; type: string; subtype: string; teachers: string; role: "案主" | "参与者";
+    activity_type?: string; course_key?: string }>
 }
 export interface PrincipalArrivalDateGroup {
   id: string
@@ -236,9 +250,11 @@ export interface PrincipalBreakdown {
     totals: PrincipalParticipationStats
     by_type: PrincipalParticipationOption[]
     by_participant: PrincipalParticipationOption[]
+    members?: PrincipalParticipationMember[]
   }
-  traffic?: PrincipalBreakdownItem[]
-  invite_traffic?: PrincipalBreakdownItem[]
+  traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
+  invite_traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
+  booking_inviters?: PrincipalBreakdownItem[]
   /** 升单配置大类，顺序与配置页一致 */
   traffic_upsell_levels?: PrincipalBreakdownItem[]
   /** 邀约人维度：每人发起 / 邀约到店人次 */
@@ -255,6 +271,7 @@ export interface PrincipalBreakdown {
       id: string
       date: string
       visit_date: string
+      arrive_time?: string
       customer_id: string
       customer: string
       name: string
@@ -297,14 +314,40 @@ export interface PrincipalBreakdown {
   /** 当前角色能看到哪些客户档案隐私字段（到访目的 / 创伤经历 / 当下卡点 / 工作情况 / 其他信息） */
   traffic_profile_fields?: string[]
 }
+export interface PrincipalAgeSplit { new: number; old: number; unknown: number }
+export interface PrincipalAgeTotals {
+  people: PrincipalAgeSplit
+  times: PrincipalAgeSplit
+  cancel_people?: PrincipalAgeSplit
+  cancel_times?: PrincipalAgeSplit
+}
+export type PrincipalCustomerAge = Partial<Record<"initiated" | "booking" | "participation", PrincipalAgeTotals>>
 export interface PrincipalResult extends PaginatedResponse<PrincipalRow> {
+  customer_age?: PrincipalCustomerAge
+  first_traffic_page?: PaginatedResponse<PrincipalBreakdownCustomer & { referrer: string }>
   overview_metrics?: {
     traffic_count: number
     traffic_deals: number
     traffic_products: PrincipalBreakdownItem[]
+    traffic_funnel?: {
+      invited: number
+      effective_invited: number
+      arrived: number
+      cancelled?: number
+      next_month?: number
+      experience: number
+      conversion: number
+      upsell: number
+      repurchase: number
+    }
     invite: Record<string, { times: number; people: number }>
+    booking?: { times: number; people: number; cancel_times: number; cancel_people: number }
     initiated_times: number
     initiated_people: number
+    initiated_cancel_times?: number
+    initiated_cancel_people?: number
+    initiated_no_show_people?: number
+    initiated_arrive_people?: number
   }
   summary: Record<string, string | number>
   /** 明细列表这一批的口径（已应用二级勾选）：成交量 / 成交人数 / 付费项目 */
@@ -318,14 +361,55 @@ export interface PrincipalRuleFields {
   fields: AnalysisMetadata["fields"]
   operators: AnalysisMetadata["operators"]
 }
+function principalQuery<T>(query: PrincipalQuery & { mobile_group?: "traffic" }, page: number, page_size: number, firstTrafficPage = false,
+  customerAge: "" | "invite" | "participation" = "") {
+  const params = new URLSearchParams()
+  if (firstTrafficPage) params.set("first_traffic_page", "true")
+  if (customerAge) params.set("customer_age", customerAge)
+  const path = params.size ? `/api/principal/query?${params}` : "/api/principal/query"
+  const body = JSON.stringify({ ...query, page, page_size })
+  if (query.log_analysis) return request<T>(path, { method: "POST", body })
+  const run = async () => {
+    const signal = AbortSignal.timeout(300_000)
+    try {
+      return await request<T>(path, { method: "POST", body, signal })
+    } catch (error) {
+      if (signal.aborted) throw new Error("统计服务响应超时，请重新查询。")
+      throw error
+    }
+  }
+  return reusePendingRead(JSON.stringify([window.location.pathname, customerLightScope(), path, body]), run)
+}
+
 export const principalApi = {
   metadata: (lite = false) => request<PrincipalMetadata>(`/api/principal/metadata${lite ? "?lite=true" : ""}`),
   ruleFields: () => request<PrincipalRuleFields>("/api/principal/rule-fields"),
-  query: (query: PrincipalQuery, page: number, page_size: number) => request<PrincipalResult>("/api/principal/query", { method: "POST", body: JSON.stringify({ ...query, page, page_size }) }),
+  query: principalQuery<PrincipalResult>,
+  trafficOverview: async (query: PrincipalQuery, pageSize: number): Promise<PrincipalResult> => {
+    // 复用新旧后端都支持的分页投影，一次返回统计卡片和客户第一页。
+    type TrafficRow = PrincipalBreakdownCustomer & { referrer: string }
+    type TrafficResponse = Omit<PrincipalResult, "items"> & {
+      items: (Omit<TrafficRow, "tags"> & { tags?: string[] | string })[]
+      mobile: PrincipalResult["overview_metrics"]
+    }
+    const { mobile, items, ...result } = await principalQuery<TrafficResponse>(
+      { ...query, mobile_group: "traffic" }, 1, pageSize,
+    )
+    return {
+      ...result,
+      items: [],
+      overview_metrics: mobile,
+      first_traffic_page: {
+        items: items.map(row => ({ ...row, tags: typeof row.tags === "string" ? [row.tags] : row.tags })),
+        page: result.page,
+        page_size: result.page_size,
+        total: result.total,
+        total_pages: result.total_pages,
+      },
+    }
+  },
   details: async <T,>(query: PrincipalQuery, page: number, page_size: number) => {
-    const result = await request<{ overview_detail: PaginatedResponse<T> }>("/api/principal/query", {
-      method: "POST", body: JSON.stringify({ ...query, page, page_size }),
-    })
+    const result = await principalQuery<{ overview_detail: PaginatedResponse<T> }>(query, page, page_size)
     return result.overview_detail
   },
   rules: () => request<SavedConversionRule[]>("/api/principal/rules"),
@@ -473,6 +557,9 @@ async function performRequest<T>(path: string, options?: RequestInit): Promise<T
       throw new OperationCancelledError("已取消操作，名单和抵扣记录未改变")
     }
     const detail = data.detail
+    if (!detail && res.status >= 500 && path.startsWith("/api/principal/")) {
+      throw new Error("统计服务暂时无法返回数据，请稍后重新查询。")
+    }
     const msg = Array.isArray(detail) ? detail.map((d: any) => cleanValidationMessage(d.msg, JSON.stringify(d))).join("; ") : (detail || `请求失败: ${res.status}`)
     throw new Error(msg)
   }

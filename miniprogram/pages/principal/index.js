@@ -668,31 +668,49 @@ Page({
   /** 「已筛选：xxx ✕」——点 ✕ 取消这一项 */
   clearPick(e) { this.togglePick({ currentTarget: { dataset: { value: e.currentTarget.dataset.value } } }) },
   clearFilters() { this.setData({ picks: [] }); this.updateQuery({ participant_scope: '' }) },
-  /** 经营概况四张卡与 PC 保持同一统计口径。 */
+  inviteMetrics(result, picks) {
+    if (result.mobile) return result.mobile
+    const breakdown = result.breakdown || {}
+    const customers = this.filteredTrafficCustomers({ ...breakdown, traffic: breakdown.invite_traffic || breakdown.traffic }, picks)
+    const inviters = picks.filter(value => value.startsWith('inviter:'))
+    const groups = (breakdown.invite_inviters || []).filter(group => !inviters.length || inviters.includes(`inviter:${group.key}`))
+    const invite = {}
+    for (const key of ['cancel_count', 'no_show_count', 'arrive_count']) {
+      invite[key] = {
+        times: customers.reduce((sum, item) => sum + Number(item[key] || 0), 0),
+        people: customers.filter(item => Number(item[key] || 0) > 0).length,
+      }
+    }
+    return {
+      invite,
+      initiated_times: groups.reduce((sum, group) => sum + Number(group.initiated_count || 0), 0),
+      initiated_people: new Set(groups.flatMap(group => (group.records || []).map(record => record.customer_id)).filter(Boolean)).size,
+    }
+  },
   buildCards(result) {
     const summary = result.summary || {}, breakdown = result.breakdown || {}
     const referral = breakdown.traffic || []
-    const mobile = result.mobile
-    const customers = mobile ? [] : this.filteredTrafficCustomers(breakdown, this.data.picks)
-    const invited = mobile ? mobile.invite_total : customers.reduce((sum, item) => sum + Number(item.cancel_count || 0) + Number(item.no_show_count || 0) + Number(item.arrive_count || 0), 0)
-    const cancelled = mobile ? mobile.invite.cancel_count.times : customers.reduce((sum, item) => sum + Number(item.cancel_count || 0), 0)
-    const noShow = mobile ? mobile.invite.no_show_count.times : customers.reduce((sum, item) => sum + Number(item.no_show_count || 0), 0)
-    const arrived = mobile ? mobile.invite.arrive_count.times : customers.reduce((sum, item) => sum + Number(item.arrive_count || 0), 0)
+    const stats = this.inviteMetrics(result, this.data.picks)
     const deals = breakdown.deals || []
     return [
       { key: 'traffic', title: '引流人数', value: summary['引流人数'] ?? 0, unit: '人',
         help: '按引流日期统计；该组织/俱乐部所属人员的引流总人数',
         sub: `${referral.filter(item => item.key !== '未配置').length} 位引流人 · 成交 ${referral.reduce((sum, item) => sum + (item.deal_count || 0), 0)} 笔` },
-      { key: 'invite', title: '邀约到店', value: invited, unit: '次',
-        help: '统计周期内邀约页面里的客户总数',
-        sub: `取消 ${cancelled} · 未到场 ${noShow} · 已到场 ${arrived}` },
-      { key: 'participation', title: '活动参与', value: summary['活动参与次数'] ?? 0, unit: '次',
-        help: `${this.data.query.scope_type === 'person' ? '按所选个人的全部引流客户' : '按所选组织所属引流人的全部客户'}统计所选时间内实际到场的活动，不限制客户引流日期，包含跨组织活动。沙龙活动和沙龙技能学习只统计参与者。`,
+      { key: 'initiated', title: '发起邀约数', value: stats.initiated_times, unit: '次',
+        help: '按邀约创建日期计次，含约在下月及尚未到场的邀约。', sub: `涉及 ${stats.initiated_people} 人` },
+      { key: 'invite', title: '客户本期预约', value: stats.invite.arrive_count.people, unit: '人',
+        help: '按到访日期统计已确认到场的客户，同一客户在所选期间只算一人。', sub: `确认到场 ${stats.invite.arrive_count.times} 人次` },
+      { key: 'participation', title: '客户活动参与', value: summary['活动参与次数'] ?? 0, unit: '次',
+        help: `${this.data.query.scope_type === 'person'
+          ? '统计所选本人邀约且在所选期间实际到店的客户，在同期参加活动的人次。'
+          : '统计所选时间内实际到场参加本组织活动的所有客户，不限制引流人。'}沙龙活动和沙龙技能学习只统计参与者。`,
         sub: `案主 ${summary['活动案主次数'] ?? 0} 次 · 参与者 ${summary['活动参与者次数'] ?? 0} 次` },
-      { key: 'courses', title: '课程数据', value: summary['课程数'] ?? 0, unit: '场',
-        help: '', sub: `总 ${summary['课时数'] ?? 0} 课时` },
+      { key: 'courses', title: '上课数据', value: summary['课程数'] ?? 0, unit: '场',
+        help: this.data.query.scope_type === 'person' ? '按课程日期统计所选本人担任课程老师的场次。' : '',
+        sub: `总 ${summary['课时数'] ?? 0} 课时` },
       { key: 'deals', title: '成交量', value: summary['交易笔数'] ?? 0, unit: '笔',
-        help: '', sub: `会员卡 ${deals.filter(item => item.key === 'membership').reduce((sum, item) => sum + Number(item.count || 0), 0)} 笔 · 其他 ${deals.filter(item => item.key !== 'membership').reduce((sum, item) => sum + Number(item.count || 0), 0)} 笔` },
+        help: this.data.query.scope_type === 'person' ? '统计所选本人引流客户在所选期间的成交笔数。' : '',
+        sub: `会员卡 ${deals.filter(item => item.key === 'membership').reduce((sum, item) => sum + Number(item.count || 0), 0)} 笔 · 其他 ${deals.filter(item => item.key !== 'membership').reduce((sum, item) => sum + Number(item.count || 0), 0)} 笔` },
     ]
   },
   /** 点开某张卡后的二级项 + 指标条 */
@@ -713,7 +731,7 @@ Page({
     const selects = []
     let title = ''
     if (group === 'participation') {
-      title = '活动参与明细'
+      title = '客户活动参与明细'
       const participation = breakdown.participation || {}
       const option = (item, hasOwners) => ({ key: item.key, label: item.label,
         text: `${hasOwners ? `案主 ${item.owner_people || 0} 人 · ` : ''}参与者 ${item.participant_people || 0} 人` })
@@ -735,7 +753,7 @@ Page({
       }
       selects.push(select('购买类型', 'buy', (breakdown.buys || []).map(item => ({ key: item.key, label: item.label, text: `${item.count} 笔` }))))
     } else if (group === 'courses') {
-      title = '课程数据明细'
+      title = '上课数据明细'
       const types = (breakdown.courses && breakdown.courses.by_type) || []
       selects.push(select('活动类型', 'type', types.map(item => ({ key: item.key, label: item.label, text: `${item.count} 场 · ${item.hours || 0} 课时` }))))
       const pickedType = types.find(item => pickedOf('type').indexOf(item.key) >= 0)
@@ -748,9 +766,9 @@ Page({
       }
       selects.push(select('课程老师', 'teacher', ((breakdown.courses && breakdown.courses.by_teacher) || []).map(item => ({ key: item.key, label: item.label, text: `${item.count} 场 · ${item.hours || 0} 课时` }))))
     } else if (group === 'invite') {
-      title = '邀约到店明细'
+      title = this.data.inviteView === 'initiated' ? '发起邀约数明细' : '客户本期预约明细'
       selects.push(select('邀约人', 'inviter', (breakdown.invite_inviters || []).map(item => ({ key: item.key, label: item.label, text: `发起邀约 ${item.initiated_count || 0} 次` }))))
-      selects.push(select('引流人', 'traffic', (breakdown.traffic || []).map(item => ({ key: item.key, label: item.label, text: `邀约到店 ${item.invite_count || 0} 次` }))))
+      selects.push(select('引流人', 'traffic', (breakdown.invite_traffic || breakdown.traffic || []).map(item => ({ key: item.key, label: item.label, text: `预约到访 ${item.invite_count || 0} 次` }))))
     } else {
       title = '引流人数明细'
       const filters = breakdown.traffic_filters || {}
@@ -1041,30 +1059,13 @@ Page({
       ]
     }
     if (group === 'invite') {
-      if (result.mobile) {
-        const stats = result.mobile
-        const item = key => stats.invite[key] || { times: 0, people: 0 }
-        return [
-          { ...metric('邀约到店总次', `${stats.invite_total} 次`), sub: `${stats.invite_people} 人` },
-          { ...metric('取消', `${item('cancel_count').times} 次`), sub: `${item('cancel_count').people} 人` },
-          { ...metric('未到店', `${item('no_show_count').times} 次`), sub: `${item('no_show_count').people} 人` },
-          { ...metric('已到店', `${item('arrive_count').times} 次`), sub: `${item('arrive_count').people} 人` },
-          { ...metric('发起邀约次', `${stats.initiated_times} 次`), sub: `${stats.initiated_people} 人` },
-        ]
-      }
-      const customers = this.filteredTrafficCustomers(result.breakdown || {}, picks)
-      const count = key => customers.reduce((sum, item) => sum + Number(item[key] || 0), 0)
-      const people = key => customers.filter(item => Number(item[key] || 0) > 0).length
-      const invited = count('cancel_count') + count('no_show_count') + count('arrive_count')
-      const initiators = (result.breakdown?.invite_inviters || []).filter(item => !picks.some(value => value.startsWith('inviter:')) || picks.includes(`inviter:${item.key}`))
-      const initiated = initiators.reduce((sum, item) => sum + Number(item.initiated_count || 0), 0)
-      const initiatedPeople = new Set(initiators.reduce((all, item) => all.concat((item.records || []).map(record => record.customer_id).filter(Boolean)), [])).size
+      const stats = this.inviteMetrics(result, picks)
+      const status = stats.invite
       return [
-        { ...metric('邀约到店总次', `${invited} 次`), sub: `${customers.filter(item => Number(item.invite_count || 0) > 0).length} 人` },
-        { ...metric('取消', `${count('cancel_count')} 次`), sub: `${people('cancel_count')} 人` },
-        { ...metric('未到店', `${count('no_show_count')} 次`), sub: `${people('no_show_count')} 人` },
-        { ...metric('已到店', `${count('arrive_count')} 次`), sub: `${people('arrive_count')} 人` },
-        { ...metric('发起邀约次', `${initiated} 次`), sub: `${initiatedPeople} 人` },
+        { ...metric('发起邀约数', `${stats.initiated_times} 次`), sub: `涉及 ${stats.initiated_people} 人` },
+        { ...metric('本期总预约', `${status.arrive_count.people} 人`), sub: `确认到场 ${status.arrive_count.times} 人次` },
+        { ...metric('取消', `${status.cancel_count.times} 次`), sub: `${status.cancel_count.people} 人` },
+        { ...metric('未到店', `${status.no_show_count.times} 次`), sub: `${status.no_show_count.people} 人` },
       ]
     }
     const scope = result.list_summary || {}, summary = result.summary || {}
@@ -1147,9 +1148,12 @@ Page({
   },
   onOverviewCard(e) {
     const key = e.currentTarget.dataset.key
-    this.setData({ overviewGroup: this.data.overviewGroup === key ? '' : key, picks: [], inviteView: 'arrive', inviteToolMenuOpen: false, sortField: '', sortOrder: 'desc',
-      query: { ...this.data.query, course_view: 'course', participant_scope: '', invite_view: 'arrive' } })
-    // 四张概况卡本身不需要重新渲染；保留下方旧内容，接口返回后一次替换，避免页面高度骤降导致闪屏和滚动归顶。
+    const group = key === 'initiated' ? 'invite' : key
+    const inviteView = key === 'initiated' ? 'initiated' : 'arrive'
+    const sameCard = this.data.overviewGroup === group && (group !== 'invite' || this.data.inviteView === inviteView)
+    this.setData({ overviewGroup: sameCard ? '' : group, picks: [], inviteView, inviteToolMenuOpen: false, sortField: '', sortOrder: 'desc',
+      query: { ...this.data.query, course_view: 'course', participant_scope: '', invite_view: inviteView } })
+    //概况卡本身不需要重新渲染；保留下方旧内容，接口返回后一次替换，避免页面高度骤降导致闪屏和滚动归顶。
     this.loadData(true, { preserveContent: true, preserveCards: true })
   },
   togglePick(e) {

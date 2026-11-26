@@ -69,6 +69,13 @@ def traffic_quick_filter(rows: list[dict], quick: str) -> list[dict]:
             continue
         if quick == "deals":
             keep = int(row.get("deals") or 0) > 0
+        elif quick == "referral_invited":
+            keep = int(row.get("referral_invited_count", row.get("initiated_count", (row.get("invite_count") or 0) + (row.get("cancel_count") or 0))) or 0) > 0
+        elif quick == "referral_arrived":
+            keep = int(row.get("referral_arrived_count", row.get("arrive_count") or 0) or 0) > 0
+        elif quick.startswith("stage:"):
+            stage = quick[6:]
+            keep = any(level.get("key") == stage for level in row.get("upsell_levels") or []) or (stage == "upsell" and bool(row.get("is_upsell")))
         elif quick.startswith("product:"):
             keep = any(product.get("key") == quick[8:] for product in row.get("products") or [])
         elif quick.startswith("subtype:"):
@@ -103,21 +110,55 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
             levels[level["key"]] += 1
     selected_inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
     chosen_inviters = [item for item in inviters if not selected_inviters or item["key"] in selected_inviters]
+    selected_referrers = [pick for pick in picks if pick.startswith("traffic:")]
+    initiated_customer_ids = {row["id"] for row in selected_customers(breakdown, selected_referrers, source="invite_traffic")} if selected_referrers else None
+    initiated_records = [
+        record for group in chosen_inviters
+        for record in group.get("records") or []
+        if record.get("customer_id") and (initiated_customer_ids is None or record["customer_id"] in initiated_customer_ids)
+    ]
+    referral_invited = sum(
+        int(row.get("referral_invited_count", row.get("initiated_count", (row.get("invite_count") or 0) + (row.get("cancel_count") or 0))) or 0) > 0
+        for row in customers
+    )
+    referral_effective_invited = sum(
+        int(row.get("referral_effective_invited_count", row.get("invite_count") or 0) or 0) > 0
+        for row in customers
+    )
+    referral_arrived = sum(
+        int(row.get("referral_arrived_count", row.get("arrive_count") or 0) or 0) > 0
+        for row in customers
+    )
+    rules_configured = bool(breakdown.get("purchase_rules_configured"))
     mobile = {
         "traffic_count": len(customers),
         "traffic_deals": sum(int(row.get("deals") or 0) for row in customers),
         "traffic_products": [{"key": key, "label": label, "count": count}
                              for (key, label), count in products.most_common()],
         "traffic_levels": [{**level, "count": levels[level["key"]]}
-                           for level in breakdown.get("traffic_upsell_levels") or []] if breakdown.get("purchase_rules_configured") or any(key == "membership" for key, _ in products) else [],
+                           for level in breakdown.get("traffic_upsell_levels") or []] if rules_configured or any(key == "membership" for key, _ in products) else [],
+        "traffic_funnel": {
+            "invited": referral_invited,
+            "effective_invited": referral_effective_invited,
+            "arrived": referral_arrived,
+            "cancelled": sum(bool(row.get("referral_cancelled_count")) for row in customers),
+            "next_month": sum(bool(row.get("referral_next_month_count")) for row in customers),
+            "experience": levels["experience"],
+            "conversion": levels["conversion"],
+            "upsell": levels["upsell"] if rules_configured else sum(bool(row.get("is_upsell")) for row in customers),
+            "repurchase": levels["repurchase"],
+        },
         "invite": {
             key: {"times": sum(int(row.get(key) or 0) for row in invite_customers),
                   "people": sum(int(row.get(key) or 0) > 0 for row in invite_customers)}
             for key in ("invite_count", "cancel_count", "no_show_count", "arrive_count")
         },
-        "initiated_times": sum(int(group.get("initiated_count") or 0) for group in chosen_inviters),
-        "initiated_people": len({record.get("customer_id") for group in chosen_inviters
-                                 for record in group.get("records") or [] if record.get("customer_id")}),
+        "initiated_times": len(initiated_records) if selected_referrers else sum(int(group.get("initiated_count") or 0) for group in chosen_inviters),
+        "initiated_people": len({record["customer_id"] for record in initiated_records}),
+        "initiated_cancel_times": sum(record.get("status") == "cancelled" for record in initiated_records),
+        "initiated_cancel_people": len({record["customer_id"] for record in initiated_records if record.get("status") == "cancelled"}),
+        "initiated_no_show_people": len({record["customer_id"] for record in initiated_records if record.get("status") == "no_show"}),
+        "initiated_arrive_people": len({record["customer_id"] for record in initiated_records if record.get("status") == "arrived"}),
     }
     mobile["invite_total"] = sum(mobile["invite"][key]["times"] for key in ("cancel_count", "no_show_count", "arrive_count"))
     mobile["invite_people"] = sum(int(row.get("invite_count") or 0) > 0 for row in invite_customers)
@@ -125,6 +166,22 @@ def overview_metrics(breakdown: dict, picks: list[str], customers=None) -> dict:
         "times": mobile["invite_total"],
         "people": sum(any(int(row.get(key) or 0) > 0 for key in ("cancel_count", "no_show_count", "arrive_count")) for row in invite_customers),
     }
+    mobile["booking"] = {
+        "people": mobile["invite"]["invited_count"]["people"],
+        "times": mobile["invite"]["invited_count"]["times"],
+        "cancel_people": mobile["invite"]["cancel_count"]["people"],
+        "cancel_times": mobile["invite"]["cancel_count"]["times"],
+    }
+    if selected_inviters and any("invite_visits" in row for row in invite_customers):
+        records = [
+            (row["id"], record)
+            for row in invite_customers
+            for record in invitation_records(row)
+            if (record.get("arrive_inviter") or "未配置") in selected_inviters
+        ]
+        cancelled = [cid for cid, record in records if record.get("status") == "cancelled"]
+        mobile["booking"] = {"people": len({cid for cid, _ in records}), "times": len(records),
+                             "cancel_people": len(set(cancelled)), "cancel_times": len(cancelled)}
     return mobile
 
 
@@ -213,7 +270,7 @@ def mobile_result(result: dict, query) -> dict:
         mobile["detail_records"] = records[start:start + query.page_size]
         mobile["detail_total"] = len(records)
     return {**result, "breakdown": compact_breakdown(breakdown), "items": rows, "total": total,
-            "page": query.page, "mobile": mobile}
+            "page": query.page, "total_pages": max(1, ceil(total / query.page_size)), "mobile": mobile}
 
 
 def invitation_records(row):

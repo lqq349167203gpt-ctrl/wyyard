@@ -48,7 +48,7 @@ def personal_data(monkeypatch):
     monkeypatch.setattr(service.customer_service, "list_customers", lambda: list(people.values()))
     monkeypatch.setattr(service.customer_access_service, "require_transaction_access", lambda *_a, **_k: None)
     visits = [NS(id=f"visit-{cid}", customer_id=cid, visit_date="2026-01-15", created_at="2026-01-14",
-                 cancelled=False, arrived=True, referrer_handler="邀约人") for cid in people]
+                 cancelled=False, arrived=True, referrer_handler="引流甲" if cid in {"new", "other"} else "邀约人") for cid in people]
     monkeypatch.setattr(service.visit_service, "list_basic_visits", lambda ids: [v for v in visits if v.customer_id in ids])
     monkeypatch.setattr(service.visit_service, "get_arrived_customer_ids_by_date", lambda: {"2026-01-15": set(people)})
     activity = NS(id="activity", date="2026-01-15", owner_id="old", participant_ids=["a", "new", "other"],
@@ -66,17 +66,25 @@ def test_person_stats_include_old_clients_but_exclude_referrer_and_others(person
     result = service.analyze(request, query())
     assert result["summary"]["引流人数"] == 1
     assert result["summary"]["交易笔数"] == result["summary"]["活动参与次数"] == 2
-    assert result["summary"]["活动案主次数"] == result["summary"]["活动参与者次数"] == 1
+    assert result["summary"]["活动案主次数"] == 0
+    assert result["summary"]["活动参与者次数"] == 2
     assert result["summary"]["课程数"] == 0 and result["items"] == []
     breakdown = result["breakdown"]
     metrics = overview_metrics(breakdown, [])
     assert metrics["traffic_count"] == metrics["traffic_deals"] == 1
     assert metrics["invite"]["arrive_count"] == {"times": 2, "people": 2}
     assert metrics["initiated_times"] == metrics["initiated_people"] == 2
+    assert metrics["booking"] == {"times": 2, "people": 2, "cancel_times": 0, "cancel_people": 0}
+    invite_query = query(overview_detail="invite_records", arrival_view="date")
+    assert {c["customer_id"] for c in detail_page(breakdown, invite_query)["items"]} == {"old", "new"}
+    initiated_query = invite_query.model_copy(update={"invite_view": "initiated"})
+    initiated = detail_page(breakdown, initiated_query)["items"]
+    assert {c["customer_id"] for c in initiated} == {"new", "other"}
+    assert {c["arrive_inviter"] for c in initiated} == {"引流甲"}
     assert [c["id"] for c in breakdown["traffic"][0]["customers"]] == ["new"]
     assert breakdown["traffic"][0]["products"][0]["count"] == 1
-    for kind in ("invite_arrivals", "participation"):
-        assert {c["id"] for c in detail_page(breakdown, query(overview_detail=kind))["items"]} == {"old", "new"}
+    assert {c["id"] for c in detail_page(breakdown, query(overview_detail="invite_arrivals"))["items"]} == {"old", "new"}
+    assert {c["id"] for c in detail_page(breakdown, query(overview_detail="participation"))["items"]} == {"new", "other"}
     assert {c["customer_id"] for c in service.analyze(request, query(tab="orders"))["items"]} == {"old", "new"}
     compact = compact_breakdown(breakdown)
     assert "customers" not in compact["invite_traffic"][0] and "members" not in compact["participation"]
@@ -151,11 +159,13 @@ def test_person_arrival_export_includes_historical_referrals_and_excludes_other_
 def personal_courses(personal_data, monkeypatch):
     import json
 
-    request, people, _ = personal_data
+    request, people, permissions = personal_data
     # 使用真实课程汇总入口，核对多人同课、只有案主、未到场和不可见组织的边界。
+    permissions["principal_views"] = {"organization": False, "person": True}
     monkeypatch.setattr(service, "collect_data", collect_course_data)
     organizations, _, _ = service.scope(request)
-    monkeypatch.setattr(service.organization_service, "list_organizations", lambda: organizations)
+    hidden_org = NS(id="hidden", name="不可见组织", member_ids=[])
+    monkeypatch.setattr(service.organization_service, "list_organizations", lambda: [*organizations, hidden_org])
     monkeypatch.setattr(course_service, "list_courses", lambda: [NS(id="course", organization_id="org"), NS(id="hidden", organization_id="hidden")])
     monkeypatch.setattr(course_type_service, "list_course_types", lambda: [])
     monkeypatch.setattr(service.project_deduction_service, "list_deductions", lambda: [])
@@ -164,13 +174,14 @@ def personal_courses(personal_data, monkeypatch):
 
     def activity(aid, **values):
         return NS(**{"id": aid, "date": "2026-01-15", "course_id": "course", "course_type": "读书交流",
-                     "activity_name": "读书会", "name": "觉醒游戏", "teacher_ids": ["b"], "participant_ids": [],
+                     "activity_name": "读书会", "name": "觉醒游戏", "teacher_ids": ["a"], "participant_ids": [],
                      "withdrawn_participant_ids": [], "groups": [], "owner_id": "", "description": "",
                      "is_deleted": False, "membership_deduction_count": 2, **values})
 
     classes = [activity("shared", participant_ids=["old", "new", "other", "a"]),
-               activity("unrelated", participant_ids=["other", "a"]),
-               activity("absent", participant_ids=["new"], date="2026-01-16"),
+               activity("unrelated", teacher_ids=["b"], participant_ids=["new", "other", "a"]),
+               activity("absent", teacher_ids=["b"], participant_ids=["new"], date="2026-01-16"),
+               activity("taught-without-referred-clients", participant_ids=["other"]),
                activity("previous", participant_ids=["old"], date="2025-12-31"),
                activity("hidden", participant_ids=["old"], course_id="hidden"),
                activity("deleted", participant_ids=["new"], is_deleted=True)]
@@ -185,13 +196,13 @@ def personal_courses(personal_data, monkeypatch):
 
 def test_person_courses_count_shared_session_once_and_scope_names_and_service_people(personal_courses):
     result = service.analyze(personal_courses, query())
-    assert result["summary"]["课程数"] == 3
-    assert result["summary"]["课时数"] == 4
+    assert result["summary"]["课程数"] == 4
+    assert result["summary"]["课时数"] == 6
     assert result["summary"]["到场人数"] == result["summary"]["到场人次"] == 2
     assert result["summary"]["服务案主人次"] == 2
     assert result["summary"]["服务参与人次"] == 2
     rows = {row["id"]: row for row in result["items"]}
-    assert set(rows) == {"class:shared", "gcs:owner", "eks:parts"}
+    assert set(rows) == {"class:shared", "class:taught-without-referred-clients", "gcs:owner", "eks:parts"}
     salon = rows["class:shared"]
     assert salon["participants"] == 2
     assert {person["id"] for person in salon["new_people"] + salon["old_people"]} == {"old", "new"}
@@ -200,7 +211,7 @@ def test_person_courses_count_shared_session_once_and_scope_names_and_service_pe
     assert "部位数｜2 处" in "\n".join(rows["eks:parts"]["details"])
     assert all("其他客户" not in "\n".join(row["details"]) for row in rows.values())
     salon_stats = next(item for item in result["breakdown"]["courses"]["by_type"] if item["key"] == "沙龙活动")
-    assert salon_stats["count"] == 1 and salon_stats["people"] == salon_stats["visits"] == 2
+    assert salon_stats["count"] == 2 and salon_stats["people"] == salon_stats["visits"] == 2
     # 活动名称是「读书会」，二级统计按沙龙类型「读书交流」。
     assert [(item["key"], item["label"], item["organization"]) for item in salon_stats["subtypes"]] == [
         ("读书交流｜俱乐部", "读书交流", "俱乐部"),
@@ -210,9 +221,10 @@ def test_person_courses_count_shared_session_once_and_scope_names_and_service_pe
 
 def test_person_course_filters_participant_view_and_export_share_scope(personal_courses):
     result = service.analyze(personal_courses, query(breakdown=["type:沙龙活动"]))
-    assert [row["id"] for row in result["items"]] == ["class:shared"]
+    expected = {"class:shared", "class:taught-without-referred-clients"}
+    assert {row["id"] for row in result["items"]} == expected
     typed = service.analyze(personal_courses, query(breakdown=["type:沙龙活动", "course:读书交流｜俱乐部"]))
-    assert [row["id"] for row in typed["items"]] == ["class:shared"]
+    assert {row["id"] for row in typed["items"]} == expected
     titled = service.analyze(personal_courses, query(breakdown=["type:沙龙活动", "course:读书会｜俱乐部"]))
     assert titled["items"] == []
     participants = service.analyze(personal_courses, query(course_view="participant", participant_scope="internal"))

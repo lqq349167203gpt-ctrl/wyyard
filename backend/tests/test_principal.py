@@ -881,6 +881,9 @@ def test_collector_uses_course_org_and_excludes_hidden_voided_and_withdrawn(monk
     }
     assert all(item["participant_ids"] == ["c1"] for item in courses[1:])
     assert [e["id"] for e in events if e["kind"] == "purchase"] == ["purchase:membership:zero"]
+    _, _, history, page_courses = service.collect_data(request, course_period=("2026-02-01", "2026-02-28"))
+    assert history == events
+    assert page_courses == []
     # 筛选选项保留相同的可见活动/产品，但无需计算课程详情、课时和粗门关联。
     monkeypatch.setattr(statistics, "_course_owner_details", lambda *_: pytest.fail("元数据不应计算案主详情"))
     monkeypatch.setattr(statistics, "_course_activity_hours", lambda *_: pytest.fail("元数据不应计算课时"))

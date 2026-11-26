@@ -9,7 +9,7 @@ from app.models.base import SafeBaseModel, StrictBaseModel
 IncomeStability = Literal["", "收入稳定", "收入不稳定"]
 PersonalAnnualIncome = Literal["", "10w以下", "10~20w", "20~30w", "30~50w", "50w以上"]
 HouseholdAnnualIncome = Literal["", "20w以下", "20~30w", "30~40w", "40~50w", "50~100w", "100w以上"]
-CustomerQuality = Literal["正常", "忽视"]
+CustomerQuality = Literal["正常", "忽视", "服务到期"]
 ReferrerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
 
 
@@ -294,7 +294,7 @@ class CustomerUpdate(StrictBaseModel):
         return v
 
 
-class CustomerHandoff(StrictBaseModel):
+class CustomerHandoff(SafeBaseModel):
     id: str
     handler: str
     handler_account_id: str = ""
@@ -302,6 +302,8 @@ class CustomerHandoff(StrictBaseModel):
     assigned_by: str = ""
     accepted_at: Optional[datetime] = None
     accepted_by: str = ""
+    accepted_evidence_id: str = ""
+    accepted_evidence_type: str = ""
 
 
 class Customer(CustomerBase):

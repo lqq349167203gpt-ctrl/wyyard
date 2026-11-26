@@ -13,6 +13,8 @@ from datetime import datetime
 from math import ceil
 from zoneinfo import ZoneInfo
 
+from fastapi import HTTPException
+
 from app.services import (
     customer_access_service,
     position_edit_permission_service,
@@ -29,16 +31,17 @@ _lock = threading.Lock()
 _TTL = 15
 _MAX_ENTRIES = 8
 _MAX_ROWS = 10000
+_MAX_INFLIGHT = 2
 
 
-def query_result(request, query):
+def query_result(request, query, *, first_traffic_page=False, customer_age=""):
     # 两端复用同一安全机制；mobile_group 在条件键中，手机裁剪仍由原入口完成。
     version = data_revision()
     roles = get_request_roles(request)
     permissions = position_edit_permission_service.get_permissions(roles)
     criteria = query.model_dump(mode="json", exclude={
         "page", "page_size", "log_analysis", "compact_overview", "overview_detail", "overview_detail_key",
-        "participant_layout",
+        "participant_layout", "invite_view",
         "detail_picks", "detail_quick_filter", "detail_sort_by", "detail_sort_order", "arrival_view",
     })
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -52,6 +55,8 @@ def query_result(request, query):
             pending = _inflight.get(key)
             owner = pending is None
             if owner:
+                if len(_inflight) >= _MAX_INFLIGHT:
+                    raise HTTPException(503, "统计服务正在处理其他查询，请稍后重试")
                 pending = _inflight[key] = threading.Event()
         if not owner:
             pending.wait()
@@ -93,10 +98,18 @@ def query_result(request, query):
             permissions=permissions.get("customer_access", {}))
     if query.compact_overview and not query.mobile_group:
         breakdown = result.get("breakdown", {})
+        if first_traffic_page:
+            detail_query = query.model_copy(update={"overview_detail": "traffic", "page": 1})
+            response["first_traffic_page"] = principal_response_service.detail_page(breakdown, detail_query)
         response["breakdown"] = principal_mobile_service.compact_breakdown(breakdown)
         response["overview_metrics"] = principal_mobile_service.overview_metrics(breakdown, query.detail_picks)
+        if customer_age:
+            response["customer_age"] = principal_response_service.customer_age_stats(breakdown, query, customer_age)
+    response.update(page=page, page_size=query.page_size, total_pages=pages)
+    if query.mobile_group == "traffic":
+        # 只复制引流客户当前页和卡片，避免复制整批客户、课程及邀约明细。
+        response = principal_mobile_service.mobile_result(response, query)
     result = deepcopy(response)
-    if query.tab in {"courses", "overview"} and query.course_view == "participant" and not query.participant_history_organization_id and customer_access_service.can_view_any_note(permissions=permissions["customer_access"]):
+    if query.mobile_group != "traffic" and query.tab in {"courses", "overview"} and query.course_view == "participant" and not query.participant_history_organization_id and customer_access_service.can_view_any_note(permissions=permissions["customer_access"]):
         result["items"] = principal_service.participant_feedback(result["items"], course_cards=query.participant_layout == "courses")
-    result.update(page=page, page_size=query.page_size, total_pages=pages)
     return customer_access_service.protect_note_payload(result, permissions=permissions.get("customer_access", {}))

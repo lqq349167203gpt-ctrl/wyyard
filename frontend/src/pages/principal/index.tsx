@@ -1,12 +1,11 @@
 import { defaultOrganization } from "@/lib/default-organization"
 import { MemberLabels } from "@/components/member-labels"
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { Download, GripVertical, Plus, Save, SlidersHorizontal, Trash2, X } from "lucide-react"
-import { principalApi, customerDetailApi, type AnalysisCondition, type AnalysisOperator, type ConversionAction, type ConversionRule, type PrincipalBreakdown, type PrincipalBreakdownCustomer, type PrincipalMetadata, type PrincipalQuery, type PrincipalResult, type PrincipalRow, type PrincipalRuleFields, type SavedConversionRule } from "@/lib/api"
+import { principalApi, customerDetailApi, visitApi, type AnalysisCondition, type AnalysisOperator, type ConversionAction, type ConversionRule, type PrincipalBreakdown, type PrincipalBreakdownCustomer, type PrincipalMetadata, type PrincipalQuery, type PrincipalResult, type PrincipalRow, type PrincipalRuleFields, type SavedConversionRule } from "@/lib/api"
 import { AnalysisConditionRow } from "@/components/analysis-condition-row"
 import { AnalysisPeriodFilter } from "@/components/analysis-period-filter"
-import DetailView from "@/pages/healing-records/components/detail-view"
 import { monthRange } from "@/lib/date-ranges"
 import { VALUELESS_OPERATORS, groupFieldOptions, makeCondition, type AnalysisFieldDefinition, type AnalysisFieldOption } from "@/lib/analysis-conditions"
 import { Button } from "@/components/ui/button"
@@ -18,10 +17,15 @@ import { EmptyValue } from "@/components/empty-value"
 import { PaginationBar } from "@/components/pagination-bar"
 import { useServerPagination } from "@/hooks/use-server-pagination"
 import { TeacherFollowUpDialog, TeacherFollowUpList } from "./teacher-follow-up-list"
-import { InviteArrivalDateList } from "./invite-arrival-date-list"
 import { CourseParticipantList, isCourseParticipantCard, type CourseParticipantCard } from "./course-participant-list"
 import { MemberParticipationList } from "./member-participation-list"
+import { inviteRecordPage, legacyInviteQuery, legacyInviteRows, withLegacyPersonalInitiation, type InviteRecordRow } from "./legacy-invite-records"
+import { filterLegacyParticipation, legacyCustomerAge } from "./customer-age"
+import type { PrincipalAgeSplit, PrincipalCustomerAge } from "@/lib/api"
+import type { PreviewPrincipalResult } from "./preview-organization-participation"
 import { principalRecordRows, type PrincipalRecordType } from "@/lib/principal-record-details"
+
+const DetailView = lazy(() => import("@/pages/healing-records/components/detail-view"))
 
 function groupedSalonCourses<T extends { key: string; label: string; organization?: string }>(subtypes: T[], organizations: { name: string }[]) {
   const rows = subtypes.map(item => {
@@ -49,8 +53,7 @@ const INITIAL_RULE: ConversionRule = {
   target_mode: "any", window_days: 30, same_organization: true,
   organization_id: "", date_from: "", date_to: "",
 }
-type InviteInitiatedRecord = NonNullable<NonNullable<PrincipalBreakdown["invite_inviters"]>[number]["records"]>[number]
-type OverviewCustomerRow = PrincipalBreakdownCustomer & { referrer: string; arrival_id?: string }
+type OverviewCustomerRow = PrincipalBreakdownCustomer & { referrer: string }
 const TABS = [{ key: "overview", label: "经营概况" }, { key: "conversion", label: "转化分析" }] as const
 // 沙龙活动、沙龙技能学习仅有参与者身份。
 const PARTICIPANT_ONLY_ACTIVITY_TYPES = new Set(["class", "ics"])
@@ -65,7 +68,7 @@ function loadConversionDraft(): { rule?: ConversionRule; rule_id?: string; organ
   }
 }
 /** 点下面的数字筛引流客户列表 */
-type TrafficQuickFilter = { kind: "initiated" | "invite" | "cancel" | "no_show" | "arrive" | "deals" | "product" | "subtype"; value?: string; label: string }
+type TrafficQuickFilter = { kind: "initiated" | "invite" | "cancel" | "no_show" | "arrive" | "deals" | "product" | "subtype" | "referral_invited" | "referral_arrived" | "stage"; value?: string; label: string }
 const KIND_OPTIONS = [
   { value: "coarse_usage", label: "参加粗门活动" },
   { value: "attendance", label: "参加课程" },
@@ -634,6 +637,8 @@ function ActionEditor({ value, onChange, metadata }: { value: ConversionAction; 
 
 export default function PrincipalPage() {
   const [metadata, setMetadata] = useState<PrincipalMetadata | null>(null)
+  const [metadataError, setMetadataError] = useState("")
+  const [metadataAttempt, setMetadataAttempt] = useState(0)
   const fullMetadataLoaded = useRef(false)
   const rulesLoaded = useRef(false)
   const [rules, setRules] = useState<SavedConversionRule[]>([])
@@ -648,12 +653,29 @@ export default function PrincipalPage() {
     tab: "overview", product: "", activity_type: "", course_subtype: "", order_filter: "", status: "",
     rule: conversionDraft?.rule ?? INITIAL_RULE,
   }))
-  const [result, setResult] = useState<PrincipalResult | null>(null)
+  const [result, setResult] = useState<PreviewPrincipalResult | null>(null)
   const [overviewScopeType, setOverviewScopeType] = useState<"organization" | "person">("organization")
   const [selectedReferrerId, setSelectedReferrerId] = useState("")
   const scopeTypes = metadata?.scope_types ?? ["organization", "person"]
   const effectiveScope = scopeTypes.includes(overviewScopeType) ? overviewScopeType : scopeTypes[0]
   const personalScope = query.tab === "overview" && effectiveScope === "person"
+  const selectedReferrerName = metadata?.referrers?.find(item => item.id === selectedReferrerId)?.name ?? ""
+  const isLegacyPersonalPreview = (data?: PrincipalResult | null) => import.meta.env.DEV && window.location.port === "5186"
+    && personalScope && !!selectedReferrerName && !!data && !data.notice?.includes("发起邀约按所选本人")
+  const isLegacyPersonalOperations = (data?: PrincipalResult | null) => import.meta.env.DEV && window.location.port === "5186"
+    && personalScope && scopeTypes.includes("organization") && !!selectedReferrerName && !!data
+    && !data.notice?.includes("课程数据按本人授课场次")
+  const legacyPersonalVisits = useRef<{ expires: number; result: ReturnType<typeof visitApi.list> } | null>(null)
+  function readLegacyVisits() {
+    const pending = legacyPersonalVisits.current
+    if (pending && pending.expires > Date.now()) return pending.result
+    const load = { expires: Infinity, result: visitApi.list() }
+    legacyPersonalVisits.current = load
+    void load.result.then(() => { load.expires = Date.now() + 15_000 }, () => {
+      if (legacyPersonalVisits.current === load) legacyPersonalVisits.current = null
+    })
+    return load.result
+  }
   const teaOrganization = defaultOrganization(metadata?.organizations ?? [])
   const statisticsReady = !!metadata && scopeTypes.includes(query.tab === "overview" ? effectiveScope : "organization")
     && (personalScope || (!!teaOrganization && query.organization_id === teaOrganization.id))
@@ -768,10 +790,6 @@ export default function PrincipalPage() {
   const [expandTeacherFollowUp, setExpandTeacherFollowUp] = useState(false)
   // 引流客户列表：默认单行截断，展开后整列换行显示全文
   const [expandTrafficCells, setExpandTrafficCells] = useState(false)
-  // 发起邀约按邀约人汇总，明细用弹窗打开，避免行内展开撑满页面。
-  const [inviteDetail, setInviteDetail] = useState<{ key: string; label: string } | null>(null)
-  const [inviteDetailSort, setInviteDetailSort] = useState<{ field: string; order: "asc" | "desc" }>({ field: "date", order: "desc" })
-  const [expandInviteDetail, setExpandInviteDetail] = useState(false)
   // 引流人数：会员身份默认只显示前 3 类，展开后铺成两列小表
   // 与「自定义筛选」表头一致：点击列头切换升/降序（当前页内排序）
   const [sortBy, setSortBy] = useState("")
@@ -816,22 +834,26 @@ export default function PrincipalPage() {
       for (const item of data.breakdown?.traffic_filters?.identity ?? []) values.add(`identity:${item.key}`)
     } else if (overviewGroup === "invite") {
       for (const item of data.breakdown?.invite_inviters ?? []) values.add(`inviter:${item.key}`)
+      for (const item of data.breakdown?.booking_inviters ?? []) values.add(`inviter:${item.key}`)
       for (const item of data.breakdown?.invite_traffic ?? data.breakdown?.traffic ?? []) values.add(`traffic:${item.key}`)
     }
     return values
   }
   // 汇总和明细共用后端筛选；引流人只影响汇总投影，不重复计算底层分析。
-  const serverPicks = breakdownPicks.filter(value => !value.startsWith("traffic:"))
-  const resultKey = JSON.stringify([query, scopeKey, listTab, breakdownPicks, listView, sortBy, sortOrder])
+  const serverPicks = breakdownPicks.filter(value => !value.startsWith("traffic:")
+    && (overviewGroup !== "invite" || !value.startsWith("inviter:")))
+  const { invite_view: invitationView, ...statisticsQuery } = query
+  const resultKey = JSON.stringify([statisticsQuery, scopeKey, listTab, overviewGroup, breakdownPicks, listView, sortBy, sortOrder])
   // 点「查询」时置 true：这一次请求要写进分析日志
   const logAnalysisRef = useRef(false)
-  const listQuery = { ...query, tab: listTab, include_overview: listTab !== query.tab,
+  const listQuery = { ...statisticsQuery, tab: listTab, include_overview: listTab !== query.tab,
     scope_type: personalScope ? "person" as const : "organization" as const,
     referrer_id: personalScope ? selectedReferrerId : "", organization_id: personalScope ? "" : query.organization_id,
     breakdown: serverPicks, list_view: listView, sort_by: sortBy, sort_order: sortOrder,
     participant_layout: query.course_view === "participant" ? "courses" as const : "rows" as const,
     compact_overview: true, detail_picks: breakdownPicks }
-  const pagination = useServerPagination<PrincipalRow>(async (page, size) => {
+  const customerAgeGroup = query.tab === "overview" && (overviewGroup === "invite" || overviewGroup === "participation") ? overviewGroup : ""
+  const pagination = useServerPagination<PrincipalRow>(async (page, size, isCurrent) => {
     const current = ++version.current
     // 条件没填完就别发请求：本地给出和自定义筛选一致的说法
     if (query.tab === "conversion") {
@@ -841,12 +863,33 @@ export default function PrincipalPage() {
     // 只有使用者主动点「查询」这一次才让后端记分析日志（切 tab、翻页不记）
     const logAnalysis = logAnalysisRef.current
     logAnalysisRef.current = false
-    const resolved = await principalApi.query(
-      logAnalysis && listQuery.tab === "conversion" ? { ...listQuery, log_analysis: true } : listQuery,
-      page,
-      size,
-    )
-    if (current === version.current) {
+    const showTraffic = listQuery.tab === "overview" && overviewGroup === "traffic"
+    const response = showTraffic && page === 1 && !breakdownPicks.length
+      ? await principalApi.trafficOverview(listQuery, size)
+      : await principalApi.query(
+        logAnalysis && listQuery.tab === "conversion" ? { ...listQuery, log_analysis: true } : listQuery,
+        page,
+        size,
+        showTraffic,
+        customerAgeGroup,
+      )
+    const legacyPreview = import.meta.env.DEV && window.location.port === "5186" && !personalScope
+      && query.tab === "overview" && response.notice?.includes("活动参与按所选组织所属引流人")
+    const organizationResult = legacyPreview
+      ? await (await import("./preview-organization-participation")).withPreviewOrganizationParticipation(response, listQuery)
+      : response
+    let resolved = organizationResult
+    if (isLegacyPersonalPreview(response) || isLegacyPersonalOperations(response)) {
+      const visits = await readLegacyVisits()
+      if (isLegacyPersonalPreview(response)) {
+        resolved = withLegacyPersonalInitiation(organizationResult, listQuery, selectedReferrerName, visits)
+      }
+      if (isLegacyPersonalOperations(response)) {
+        const { withPreviewPersonalOperations } = await import("./preview-personal-operations")
+        resolved = await withPreviewPersonalOperations(resolved, listQuery, selectedReferrerName, visits, overviewGroup === "courses", page, size)
+      }
+    }
+    if (isCurrent() && current === version.current) {
       setResult(resolved); setRuleError("")
       setResultTab(query.tab)
       setResultQueryKey(resultKey)
@@ -858,36 +901,110 @@ export default function PrincipalPage() {
     }
     return resolved
   }, { pageSize: PAGE_SIZE, enabled: statisticsReady })
+  const overviewLoading = query.tab === "overview" && statisticsReady && pagination.loading && !result
+  const [overviewSlow, setOverviewSlow] = useState(false)
+  useEffect(() => {
+    setOverviewSlow(false)
+    if (!overviewLoading) return
+    const timer = window.setTimeout(() => setOverviewSlow(true), 15_000)
+    return () => window.clearTimeout(timer)
+  }, [overviewLoading, resultKey])
   const quickFilterKey = trafficQuickFilter
     ? [trafficQuickFilter.kind, trafficQuickFilter.value].filter(Boolean).join(":") : ""
   const detailQuery = { ...listQuery, detail_picks: breakdownPicks,
     detail_sort_by: trafficSortBy, detail_sort_order: trafficSortOrder }
-  const trafficDetails = useServerPagination<OverviewCustomerRow>((page, size) =>
-    principalApi.details({ ...detailQuery, overview_detail: "traffic", detail_quick_filter: quickFilterKey }, page, size),
-  { pageSize: PAGE_SIZE, queryKey: JSON.stringify([resultKey, breakdownPicks, trafficSortBy, trafficSortOrder, quickFilterKey]),
-    enabled: statisticsReady && query.tab === "overview" && overviewGroup === "traffic" })
-  const arrivalDetails = useServerPagination<OverviewCustomerRow>((page, size) =>
-    principalApi.details({ ...detailQuery, overview_detail: "invite_arrivals", arrival_view: inviteArriveView }, page, size),
-  { pageSize: PAGE_SIZE, queryKey: JSON.stringify([resultKey, breakdownPicks, trafficSortBy, trafficSortOrder, inviteArriveView]),
-    enabled: statisticsReady && query.tab === "overview" && overviewGroup === "invite" && query.invite_view !== "initiated" && inviteArriveView !== "date" })
-  const inviteDetails = useServerPagination<InviteInitiatedRecord>((page, size) =>
-    principalApi.details({ ...listQuery, overview_detail: "invite_initiated", overview_detail_key: inviteDetail!.key,
-      detail_sort_by: inviteDetailSort.field, detail_sort_order: inviteDetailSort.order }, page, size),
-  { pageSize: PAGE_SIZE, queryKey: JSON.stringify([resultKey, inviteDetail?.key, inviteDetailSort]), enabled: !!inviteDetail })
-  const setTrafficPage = trafficDetails.goToPage
-  const setInviteArrivePage = arrivalDetails.goToPage
   const hasCurrentResult = !!result && resultTab === query.tab && resultQueryKey === resultKey
+  const trafficListReady = statisticsReady && hasCurrentResult && !pagination.error && query.tab === "overview" && overviewGroup === "traffic"
+  const trafficQueryKey = JSON.stringify([resultKey, trafficSortBy, trafficSortOrder, quickFilterKey])
+  const [loadedTrafficKey, setLoadedTrafficKey] = useState("")
+  const trafficDetails = useServerPagination<OverviewCustomerRow>(async (page, size, isCurrent) => {
+    const firstPage = result?.first_traffic_page
+    const response = page === 1 && !trafficSortBy && !quickFilterKey && firstPage?.page_size === size
+      ? firstPage
+      : await principalApi.details<OverviewCustomerRow>({ ...detailQuery, overview_detail: "traffic", detail_quick_filter: quickFilterKey }, page, size)
+    if (isCurrent()) setLoadedTrafficKey(trafficQueryKey)
+    return response
+  }, { pageSize: PAGE_SIZE, queryKey: trafficQueryKey, enabled: trafficListReady })
+  const trafficListLoaded = trafficListReady && loadedTrafficKey === trafficQueryKey && !trafficDetails.loading && !trafficDetails.error
+  const inviteRecordQuery: PrincipalQuery = {
+    ...detailQuery, overview_detail: "invite_records", invite_view: invitationView || "arrive", arrival_view: inviteArriveView,
+  }
+  const supportsInviteRecords = metadata?.invite_records_supported === true
+  const previewPersonalInitiated = invitationView === "initiated" && isLegacyPersonalPreview(result)
+  const inviteRecordKey = JSON.stringify([supportsInviteRecords, previewPersonalInitiated, inviteRecordQuery])
+  const legacyInviteRead = useRef<{ key: string; expires: number; result: Promise<PrincipalResult> } | null>(null)
+  function readLegacyInviteSource() {
+    const sourceQuery = legacyInviteQuery(inviteRecordQuery)
+    const key = JSON.stringify([localStorage.getItem("currentUser"), localStorage.getItem("userEditPermissions"), sourceQuery])
+    let pending = legacyInviteRead.current
+    if (!pending || pending.key !== key || pending.expires <= Date.now()) {
+      const load = { key, expires: Infinity, result: principalApi.query(sourceQuery, 1, 1) }
+      legacyInviteRead.current = load
+      void load.result.then(() => { load.expires = Date.now() + 15_000 }, () => {
+        if (legacyInviteRead.current === load) legacyInviteRead.current = null
+      })
+      pending = load
+    }
+    return pending.result
+  }
+  function readLegacyInviteRows() {
+    const source = previewPersonalInitiated && result ? Promise.resolve(result) : readLegacyInviteSource()
+    return source.then(data => legacyInviteRows(data.breakdown ?? {}, inviteRecordQuery))
+  }
+  const [legacyAge, setLegacyAge] = useState<{ key: string; ages: PrincipalCustomerAge } | null>(null)
+  useEffect(() => {
+    if (!hasCurrentResult || !result || result.customer_age || !customerAgeGroup) return
+    let current = true
+    const loaded = result
+    async function load() {
+      const [source, visits] = await Promise.all([
+        customerAgeGroup === "participation" && loaded.previewParticipationMembers ? loaded : readLegacyInviteSource(),
+        readLegacyVisits(),
+      ])
+      const account = JSON.parse(localStorage.getItem("currentUser") || "{}")
+      const rights = JSON.parse(localStorage.getItem("userEditPermissions") || "{}")
+      const allVisits = account.role === "超级管理员" || account.roles?.includes("超级管理员") || rights.customer_access?.scope === "all"
+      const age = legacyCustomerAge(visits, query.date_from || "0001-01-01", allVisits)
+      let ages: PrincipalCustomerAge
+      if (customerAgeGroup === "invite") {
+        const options = { ...inviteRecordQuery, arrival_view: "date" as const, detail_sort_by: "" }
+        const initiatedSource = isLegacyPersonalPreview(loaded) ? loaded : source
+        ages = {
+          initiated: age.invites(legacyInviteRows(initiatedSource.breakdown ?? {}, { ...options, invite_view: "initiated" })),
+          booking: age.invites(legacyInviteRows(source.breakdown ?? {}, { ...options, invite_view: "arrive" })),
+        }
+      } else {
+        const members = loaded.previewParticipationMembers
+          ?? filterLegacyParticipation(source.breakdown?.participation?.members ?? [], breakdownPicks)
+        ages = { participation: age.participation(members) }
+      }
+      if (current) setLegacyAge({ key: resultKey, ages })
+    }
+    void load().catch(() => { if (current) setLegacyAge({ key: resultKey, ages: {} }) })
+    return () => { current = false }
+  }, [hasCurrentResult, result, resultKey, customerAgeGroup])
+  const [loadedInviteRecordKey, setLoadedInviteRecordKey] = useState("")
+  const inviteRecords = useServerPagination<InviteRecordRow>(async (page, size, isCurrent) => {
+    const records = supportsInviteRecords && !previewPersonalInitiated
+      ? await principalApi.details<InviteRecordRow>(inviteRecordQuery, page, size)
+      : inviteRecordPage(await readLegacyInviteRows(), page, size)
+    if (isCurrent()) setLoadedInviteRecordKey(inviteRecordKey)
+    return records
+  }, { pageSize: PAGE_SIZE, queryKey: inviteRecordKey, enabled: hasCurrentResult && query.tab === "overview" && overviewGroup === "invite" })
+  const inviteRecordsReady = loadedInviteRecordKey === inviteRecordKey && !inviteRecords.loading && !inviteRecords.error
+  const setTrafficPage = trafficDetails.goToPage
   useEffect(() => {
     if (fullMetadataLoaded.current) return
     let current = true
     const lite = query.tab === "overview"
+    setMetadataError("")
     principalApi.metadata(lite).then(meta => {
       if (!current) return
       setMetadata(meta)
       fullMetadataLoaded.current = !lite
-    }).catch(e => { if (current) setError(e.message) })
+    }).catch(e => { if (current) setMetadataError(e.message || "统计范围加载失败") })
     return () => { current = false }
-  }, [query.tab])
+  }, [query.tab, metadataAttempt])
   useEffect(() => {
     if (!personalScope || !metadata) return
     if (!metadata.referrers?.some(item => item.id === selectedReferrerId)) {
@@ -913,33 +1030,21 @@ export default function PrincipalPage() {
   }, [query.tab, ruleFields])
   // 转化分析这一屏：范围与规则都等使用者点「查询」才重新拉数据（切 tab 例外，必须立刻出结果）；
   // 其他三个 tab 没有查询按钮，改了筛选即时生效。
-  const previousQueryRef = useRef(query)
-  const previousListTabRef = useRef(listTab)
-  const previousScopeRef = useRef(scopeKey)
+  const previousResultKey = useRef(resultKey)
+  const initialQueryStarted = useRef(false)
   useEffect(() => {
-    const previous = previousQueryRef.current
-    const previousListTab = previousListTabRef.current
-    const previousScope = previousScopeRef.current
-    previousQueryRef.current = query
-    previousListTabRef.current = listTab
-    previousScopeRef.current = scopeKey
-    if (previous === query && previousListTab === listTab && previousScope === scopeKey) return
-    // 转化分析不自动查询：范围与规则都等使用者点「查询」才出结果（切 tab 也不自动跑）
-    if (query.tab === "conversion") return
+    const previous = previousResultKey.current
+    previousResultKey.current = resultKey
+    // 首次默认组织就绪后，分页组件会自行查询。
+    if (statisticsReady && !initialQueryStarted.current) {
+      initialQueryStarted.current = true
+      return
+    }
+    if (previous === resultKey || !statisticsReady || query.tab === "conversion") return
     version.current++
-    // 不把结果清空：切换分组/范围时先沿用上一屏的数据，等新结果回来再替换，避免整块内容闪一下
     setDetail(null)
     pagination.resetPage()
-  }, [query, listTab, scopeKey, pagination.resetPage])
-  // 勾选/取消二级项目、切换「每笔交易 / 同一人」后重新取数（后端筛，翻页后口径仍然一致）
-  const picksKey = `${breakdownPicks.join(",")}|${listView}|${sortBy}|${sortOrder}`
-  const previousPicksRef = useRef(picksKey)
-  useEffect(() => {
-    if (previousPicksRef.current === picksKey) return
-    previousPicksRef.current = picksKey
-    version.current++
-    pagination.resetPage()
-  }, [picksKey, pagination.resetPage])
+  }, [query.tab, resultKey, statisticsReady, pagination.resetPage])
   const fieldByName = useMemo(
     () => new Map((ruleFields?.fields ?? []).map(field => [field.value, field as AnalysisFieldDefinition])),
     [ruleFields],
@@ -1101,7 +1206,7 @@ export default function PrincipalPage() {
       return parent ? `${parent.label} · ${sub}` : sub
     }
     if (prefix === "teacher") return breakdown?.courses?.by_teacher.find(item => item.key === value)?.label ?? value
-    if (prefix === "inviter") return breakdown?.invite_inviters?.find(item => item.key === value)?.label ?? value
+    if (prefix === "inviter") return [...(breakdown?.invite_inviters ?? []), ...(breakdown?.booking_inviters ?? [])].find(item => item.key === value)?.label ?? value
     if (prefix === "traffic") return breakdown?.traffic?.find(item => item.key === value)?.label ?? value
     return value
   }
@@ -1113,9 +1218,11 @@ export default function PrincipalPage() {
       return !childPrefixes(prefix).includes(pickPrefix(item))
     }))
   }
-  const selectOverviewGroup = (key: "deals" | "courses" | "traffic" | "invite" | "participation") => {
-    setQuery(current => ({ ...current, course_view: "course", participant_scope: "", invite_view: "arrive" }))
-    setOverviewGroup(overviewGroup === key ? "" : key)
+  const selectOverviewGroup = (key: typeof overviewGroup, inviteView: "initiated" | "arrive") => {
+    setQuery(current => ({ ...current, course_view: "course", participant_scope: "", invite_view: inviteView }))
+    const sameCard = overviewGroup === key && (key !== "invite" || (query.invite_view || "arrive") === inviteView)
+    setOverviewGroup(sameCard ? "" : key)
+    setSortBy("")
     resetPanel()
   }
   // 排序交给后端对「整批筛选结果」排（不是只排当前页），这里直接用返回顺序
@@ -1160,44 +1267,22 @@ export default function PrincipalPage() {
   async function download() {
     if (!hasCurrentResult || pagination.loading || pagination.error) return
     setBusy(true); setError("")
-    try { const { blob, filename } = await principalApi.download({ ...listQuery, tab: listTab, list_view: listView, breakdown: breakdownPicks,
+    try {
+      const { blob, filename } = import.meta.env.DEV && overviewGroup === "participation" && result?.previewParticipationMembers
+      ? await (await import("./preview-organization-participation")).exportPreviewParticipation(result.previewParticipationMembers, query.date_from, query.date_to)
+      : overviewGroup === "courses" && isLegacyPersonalOperations(result)
+        ? await (await import("./preview-personal-operations")).exportPreviewTeachingCourses(listQuery, selectedReferrerName)
+      : showInviteList && personalScope && (!supportsInviteRecords || previewPersonalInitiated)
+        ? await (await import("./legacy-invite-records")).exportLegacyInviteRows(await readLegacyInviteRows(), inviteTableColumns, listUnitLabel)
+      : await principalApi.download({ ...listQuery, invite_view: invitationView, tab: listTab, list_view: listView, breakdown: breakdownPicks,
       export_group: query.tab === "overview" ? overviewGroup : "",
       ...(showTrafficList ? { export_view: "traffic" as const, sort_by: trafficSortBy, sort_order: trafficSortOrder,
         breakdown: breakdownPicks, detail_quick_filter: quickFilterKey } : {}),
-      ...(showInviteArriveList ? { export_view: "invite_arrivals" as const, arrival_view: inviteArriveView,
+      ...(showInviteList ? { export_view: "invite_records" as const, arrival_view: inviteArriveView,
         breakdown: breakdownPicks, sort_by: trafficSortBy, sort_order: trafficSortOrder,
-        export_columns: visibleInviteColumns.map(column => column.key) } : {}),
+        export_columns: inviteTableColumns.map(column => column.key) } : {}),
     }); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = filename; link.click(); URL.revokeObjectURL(url) }
     catch (e) { setError(e instanceof Error ? e.message : "导出失败") } finally { setBusy(false) }
-  }
-  async function downloadInviteDetail() {
-    if (!inviteDetail) return
-    setBusy(true); setError("")
-    try {
-      const { blob, filename } = await principalApi.download({
-        ...listQuery,
-        tab: "overview",
-        invite_view: "initiated",
-        export_view: "invite_initiated",
-        export_group: "invite",
-        sort_by: inviteDetailSort.field, sort_order: inviteDetailSort.order,
-        export_columns: ["date", "visit_date", ...visibleInviteDetailColumns.map(column => column.key), "status_label"],
-        breakdown: [
-          ...serverPicks.filter(value => !value.startsWith("inviter:")),
-          `inviter:${inviteDetail.key}`,
-        ],
-      })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement("a")
-      link.href = url
-      link.download = filename
-      link.click()
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "导出失败")
-    } finally {
-      setBusy(false)
-    }
   }
   // 列表标题与「自定义筛选」结果区一致：日期区间 · 说明
   const dateSummary = query.date_from && query.date_to
@@ -1207,7 +1292,7 @@ export default function PrincipalPage() {
   const listUnitLabel = query.tab === "conversion" ? "符合条件客户"
     : query.tab === "orders" || (query.tab === "overview" && overviewGroup === "deals") ? "交易记录"
       : query.tab === "overview" && overviewGroup === "invite"
-        ? (query.invite_view === "initiated" ? "发起邀约" : "邀约到店")
+        ? (invitationView === "initiated" ? "发起邀约记录" : "客户本期预约记录")
         : query.course_view === "participant" ? "参与者" : query.course_view === "teacher_follow_up" ? "老师跟进" : "课程记录"
 
   // 展开面板：每个维度一个下拉，选项在菜单里（带数量），一行单选
@@ -1277,7 +1362,7 @@ export default function PrincipalPage() {
           : type.subtypes.map(item => ({ value: `course:${item.key}`, label: item.label, text: textOf(item) })),
       })
     }
-    panelSelects.push({
+    if (!personalScope) panelSelects.push({
       label: "课程老师", prefix: "teacher", placeholder: "全部",
       items: (breakdown?.courses?.by_teacher ?? []).map(item => ({ value: `teacher:${item.key}`, label: item.label, text: `${item.count} 场 · ${item.hours ?? 0} 课时` })),
     })
@@ -1286,21 +1371,25 @@ export default function PrincipalPage() {
   const unassignedFirst = <T extends { key?: string; label: string; muted?: boolean }>(items: T[]): T[] =>
     [...items].sort((a, b) => Number((b.key ?? b.label) === "未配置") - Number((a.key ?? a.label) === "未配置"))
   if (overviewGroup === "invite") {
-    panelSelects.push({
+    const initiatedView = invitationView === "initiated"
+    const inviters = initiatedView
+      ? (breakdown?.invite_inviters ?? []).map(item => ({ ...item, count: item.initiated_count }))
+      : breakdown?.booking_inviters ?? []
+    if (!personalScope || !initiatedView) panelSelects.push({
       label: "邀约人", prefix: "inviter", placeholder: "全部",
-      items: (breakdown?.invite_inviters ?? []).map(item => ({
+      items: inviters.map(item => ({
         value: `inviter:${item.key}`,
         label: item.label,
-        text: `发起邀约 ${item.initiated_count} 次`,
+        text: `${initiatedView ? "发起邀约" : "预约"} ${item.count} 次`,
         muted: item.key === "未配置",
       })),
     })
-    panelSelects.push({
+    if (!personalScope) panelSelects.push({
       label: "引流人", prefix: "traffic", placeholder: "全部",
       items: (breakdown?.invite_traffic ?? breakdown?.traffic ?? []).map(item => ({
         value: `traffic:${item.key}`,
         label: item.label,
-        text: `邀约到店 ${item.invite_count ?? 0} 次`,
+        text: `预约到访 ${item.invite_count ?? 0} 次`,
         muted: item.key === "未配置",
       })),
     })
@@ -1356,40 +1445,54 @@ export default function PrincipalPage() {
   const listScope = result?.list_summary
   const trafficDealTotal = overviewMetrics?.traffic_deals ?? 0
   const visitMetric = (field: string) => overviewMetrics?.invite[field] ?? { times: 0, people: 0 }
-  const trafficVisitStats = {
-    invitedCount: visitMetric("invited_count").times, invitedPeople: visitMetric("invited_count").people,
-    cancelledCount: visitMetric("cancel_count").times, cancelledPeople: visitMetric("cancel_count").people,
-    noShowCount: visitMetric("no_show_count").times, noShowPeople: visitMetric("no_show_count").people,
-    arrivedCount: visitMetric("arrive_count").times, arrivedPeople: visitMetric("arrive_count").people,
+  const booking = overviewMetrics?.booking ?? {
+    people: visitMetric("invited_count").people, times: visitMetric("invited_count").times,
+    cancel_people: visitMetric("cancel_count").people, cancel_times: visitMetric("cancel_count").times,
   }
-  // 发起邀约按邀约记录的创建日期统计，与按预计到访日期统计的“邀约到店”分开。
-  const inviteInitiatorRows = useMemo(() => {
-    const selected = new Set(picksOf("inviter:"))
-    return (breakdown?.invite_inviters ?? []).filter(item => !selected.size || selected.has(item.key))
-  }, [breakdown?.invite_inviters, breakdownPicks])
-  const inviteInitiatedTotal = inviteInitiatorRows.reduce((sum, item) => sum + item.initiated_count, 0)
+  const showingInitiatedInvites = invitationView === "initiated"
+  const ageTotals = hasCurrentResult ? result?.customer_age ?? (legacyAge?.key === resultKey ? legacyAge.ages : undefined) : undefined
+  const inviteAge = showingInitiatedInvites ? ageTotals?.initiated : ageTotals?.booking
+  const participationAge = ageTotals?.participation
+  const ageCountDate = overviewGroup === "participation" ? "每次活动当天"
+    : overviewGroup === "invite" ? "每笔邀约的创建日（含取消记录）" : ""
+  const ageSubtitle = (split: PrincipalAgeSplit | undefined, unit: "人" | "次") => (
+    <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+      <span>新人 {split ? `${split.new} ${unit}` : "—"}</span>
+      <span>老人 {split ? `${split.old} ${unit}` : "—"}</span>
+      {!!split?.unknown && <span>待核对 {split.unknown} {unit}</span>}
+    </div>
+  )
   const inviteInitiatedPeople = overviewMetrics?.initiated_people ?? 0
+  const ageInline = (split: PrincipalAgeSplit | undefined) => (split ? ` · 新 ${split.new} / 老 ${split.old}` : "")
   // 人数按客户 ID 去重；各状态可能包含同一客户，不能相加作为总人数。
   const overviewCards = [
     { id: "traffic", group: "traffic" as const, title: "引流人数（效果）", value: `${result?.summary["引流人数"] ?? "—"}`, unit: "人",
       sub: `${(breakdown?.traffic ?? []).filter(item => item.key !== "未配置").length} 位引流人 · 成交 ${(breakdown?.traffic ?? []).reduce((sum, item) => sum + (item.deal_count ?? 0), 0)} 笔`, help: <>按照引流日期进行统计</> },
-    { id: "invite", group: "invite" as const, title: "邀约到店", value: `${trafficVisitStats.invitedPeople}`, unit: "人",
-      sub: `取消 ${trafficVisitStats.cancelledPeople} · 未到场 ${trafficVisitStats.noShowPeople} · 已到场 ${trafficVisitStats.arrivedPeople}`,
-      help: <>统计周期内有邀约记录的客户人数，同一客户只算一人。取消、未到场、已到场分别去重，各项人数不可直接相加。</> },
-    { id: "participation", group: "participation" as const, title: "活动参与", value: `${breakdown?.participation?.overall.people ?? "—"}`, unit: "人",
-      sub: `案主 ${breakdown?.participation?.overall.owner_people ?? "—"} 人 · 参与者 ${breakdown?.participation?.overall.participant_people ?? "—"} 人`,
-      help: <>{personalScope ? "按所选个人的全部引流客户" : "按所选组织所属引流人的全部客户"}统计所选时间内实际到场参与活动的人数，不限制客户引流日期，包含跨组织活动。沙龙活动、沙龙技能学习只统计参与者；其他活动区分案主与参与者。老师等其他身份不计入。同一客户参加多场只算一人；案主与参与者分别去重，总人数合并去重。</> },
-    { id: "courses", group: "courses" as const, title: "课程数据", value: `${result?.summary["课程数"] ?? "—"}`, unit: "场",
+    { id: "initiated", group: "invite" as const, title: "发起邀约数", value: `${overviewMetrics?.initiated_times ?? 0}`, unit: "次",
+      sub: `涉及 ${inviteInitiatedPeople} 人${ageInline(ageTotals?.initiated?.people)}`, help: <>{personalScope ? "按所选本人发起的邀约记录统计。" : ""}按邀约创建日期计次，含约在下月及尚未到场的邀约。</> },
+    { id: "invite", group: "invite" as const, title: "客户本期预约", value: `${booking.times}`, unit: "次",
+      sub: `涉及 ${booking.people} 人${ageInline(ageTotals?.booking?.people)}`,
+      help: <>{personalScope ? "统计所选个人引流客户的预约。" : ""}按预约到访日期统计所选时间内的预约记录，包含已取消的预约。</> },
+    { id: "participation", group: "participation" as const, title: "客户活动参与", value: `${breakdown?.participation?.overall.people ?? "—"}`, unit: "人",
+      sub: `共 ${breakdown?.participation?.overall.count ?? "—"} 次`,
+      help: <>{personalScope
+        ? "统计所选本人邀约且在所选期间实际到店的客户，在同期参加活动的人数和次数。"
+        : "统计所选时间内实际到场参加本组织活动的所有客户，不限制引流人。"}同一客户参加多场只算一人，次数逐场累计。</> },
+    { id: "courses", group: "courses" as const, title: "上课数据", value: `${result?.summary["课程数"] ?? "—"}`, unit: "场",
       sub: `总 ${result?.summary["课时数"] ?? "—"} 课时`,
-      help: personalScope ? <>统计所选时间内引流客户实际到场的课程。同一场课程有多位客户参加只计一场，人数、名单与成交仅统计这些引流客户。</> : null },
+      help: personalScope ? <>按课程日期统计所选本人担任课程老师的场次，同一场课只计一次。</> : null },
     { id: "deals", group: "deals" as const, title: "成交量", value: `${result?.summary["交易笔数"] ?? "—"}`, unit: "笔",
-      sub: `会员卡 ${(breakdown?.deals ?? []).filter(item => item.key === "membership").reduce((sum, item) => sum + item.count, 0)} 笔 · 其他 ${(breakdown?.deals ?? []).filter(item => item.key !== "membership").reduce((sum, item) => sum + item.count, 0)} 笔`, help: null },
+      sub: `会员卡 ${(breakdown?.deals ?? []).filter(item => item.key === "membership").reduce((sum, item) => sum + item.count, 0)} 笔 · 其他 ${(breakdown?.deals ?? []).filter(item => item.key !== "membership").reduce((sum, item) => sum + item.count, 0)} 笔`,
+      help: personalScope ? <>统计所选本人引流客户在所选期间的成交笔数。</> : null },
   ]
   const productTotals = overviewMetrics?.traffic_products ?? []
+  const trafficFunnel = overviewMetrics?.traffic_funnel
+  const trafficTotalCount = overviewMetrics?.traffic_count ?? 0
+  const formatFunnelRate = (count: number, total: number) => total > 0 ? `${Math.round(count * 1000 / total) / 10}%` : "0%"
   const participationTotals = breakdown?.participation?.totals
   const scopeNumber = (key: string, fallback: string | number | undefined) => listScope?.[key] ?? fallback ?? "—"
   const panelMetrics: {
-    label: string; text: string; hint?: string; help?: ReactNode
+    label: string; text: string; hint?: string; help?: ReactNode; wrapLabel?: boolean
     /** 数字下面的补充说明 */
     sub?: ReactNode
     /** 引流客户列表：按有无对应记录筛，列表和导出共用后端规则 */
@@ -1403,8 +1506,9 @@ export default function PrincipalPage() {
   }[] = overviewGroup === "participation"
     ? [
       { label: "活动参与人数", text: `${participationTotals?.people ?? 0} 人`,
-        sub: <div className="flex flex-wrap gap-x-4 gap-y-1">{showParticipationOwners && <span>案主 {participationTotals?.owner_people ?? 0} 人</span>}<span>参与者 {participationTotals?.participant_people ?? 0} 人</span></div>,
-        help: <>同一成员多次参与只算一人。{showParticipationOwners && <>案主人数、参与者人数分别去重；同一成员有过两种身份时，总人数只算一人。</>}</> },
+        sub: ageSubtitle(participationAge?.people, "人") },
+      { label: "活动参与次数", text: `${participationTotals?.count ?? 0} 次`,
+        sub: ageSubtitle(participationAge?.times, "次") },
     ]
     : overviewGroup === "deals"
     ? [
@@ -1416,54 +1520,74 @@ export default function PrincipalPage() {
       ? [
         { label: "课程数", text: `${scopeNumber("课程数", result?.summary["课程数"])} 场`,
           sub: <>总 {scopeNumber("课时数", result?.summary["课时数"])} 课时</> },
-        { label: "上课人数", text: `${scopeNumber("上课人数", result?.summary["到场人数"])} 人`,
-          help: <>所选范围内按客户去重，同一客户上多堂课只算一人。</> },
         { label: "服务人数", text: `${scopeNumber("服务总人数", result?.summary["服务总人数"])} 人`,
-          sub: <>案主 {scopeNumber("服务案主人数", result?.summary["服务案主人数"])} 人 · 参与者 {scopeNumber("服务参与者人数", result?.summary["服务参与者人数"])} 人</>,
-          help: <>案主和参与者分别去重；总人数合并去重，同一客户只算一人。</> },
+          sub: <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+            <span>案主人数 {scopeNumber("服务案主人数", result?.summary["服务案主人数"])} 人</span>
+            <span>参与者人数 {scopeNumber("服务参与者人数", result?.summary["服务参与者人数"])} 人</span>
+          </div>,
+          help: <>服务人数合并案主和参与者后按客户去重，同一客户只算一人。</> },
+        { label: "服务人次", text: `${scopeNumber("服务人次", result?.summary["服务人次"])} 人次`,
+          sub: <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+            <span>案主人次 {scopeNumber("服务案主人次", result?.summary["服务案主人次"])} 人次</span>
+            <span>参与者人次 {scopeNumber("服务参与人次", result?.summary["服务参与人次"])} 人次</span>
+          </div>,
+          help: <>逐场累计案主人次和参与者人次，同一客户参加多场分别计入。</> },
       ]
       : overviewGroup === "invite"
-        ? [
-          { label: "邀约人数", text: `${trafficVisitStats.invitedPeople} 人`,
-            help: <>同一客户只算一人。各状态分别去重，人数不可直接相加。</> },
-          { label: "取消", text: `${trafficVisitStats.cancelledPeople} 人` },
-          { label: "未到店", text: `${trafficVisitStats.noShowPeople} 人`,
-            help: <>既未取消也未到店</> },
-          { label: "已到店", text: `${trafficVisitStats.arrivedPeople} 人` },
+        ? (showingInitiatedInvites ? [
+          { label: "发起邀约数", text: `${overviewMetrics?.initiated_times ?? 0} 次`, sub: ageSubtitle(inviteAge?.times, "次") },
           { label: "发起邀约人数", text: `${inviteInitiatedPeople} 人`,
-            help: <>按邀约记录的创建日期统计，所选时间内同一客户只算一人</> },
+            sub: ageSubtitle(inviteAge?.people, "人"),
+            help: <>按邀约记录的创建日期筛选，同一客户只算一人。</> },
+          { label: "取消次数", text: `${overviewMetrics?.initiated_cancel_times ?? 0} 次`, sub: ageSubtitle(inviteAge?.cancel_times, "次") },
+          { label: "取消人数", text: `${overviewMetrics?.initiated_cancel_people ?? 0} 人`, sub: ageSubtitle(inviteAge?.cancel_people, "人") },
         ]
+        : [
+          { label: "本期预约人数", text: `${booking.people} 人`, sub: ageSubtitle(inviteAge?.people, "人") },
+          { label: "本期预约次数", text: `${booking.times} 次`, sub: ageSubtitle(inviteAge?.times, "次") },
+          { label: "取消人数", text: `${booking.cancel_people} 人`, sub: ageSubtitle(inviteAge?.cancel_people, "人") },
+          { label: "取消次数", text: `${booking.cancel_times} 次`, sub: ageSubtitle(inviteAge?.cancel_times, "次") },
+        ])
         : overviewGroup === "traffic"
         ? [
-          { label: "邀约到店", text: `${trafficVisitStats.invitedPeople} 人`,
-            filter: { kind: "initiated", label: "有邀约（含取消）" },
-            help: <>按所选日期内的邀约记录统计，含已取消记录，同一客户只算一人；各状态分别去重，不直接相加</> },
-          { label: "已取消", text: `${trafficVisitStats.cancelledPeople} 人`,
-            filter: { kind: "cancel", label: "有取消邀约" } },
-          { label: "未到场", text: `${trafficVisitStats.noShowPeople} 人`,
-            help: <>既未取消也未到店</> },
-          { label: "已到场", text: `${trafficVisitStats.arrivedPeople} 人`,
-            filter: { kind: "arrive", label: "有到店" } },
+          { label: "邀约数（含已取消与下月）", wrapLabel: true, text: trafficFunnel ? `${trafficFunnel.invited} 人` : "—",
+            filter: { kind: "referral_invited", label: "有邀约记录" },
+            sub: <div className="grid gap-0.5">
+              <span>取消 {trafficFunnel?.cancelled == null ? "—" : `${trafficFunnel.cancelled} 人`}</span>
+              <span>下月 {trafficFunnel?.next_month == null ? "—" : `${trafficFunnel.next_month} 人`}</span>
+            </div> },
+          { label: "邀约率（含已取消与下月）", wrapLabel: true, text: formatFunnelRate(trafficFunnel?.invited ?? 0, trafficTotalCount) },
+          { label: "实际到场数", text: `${trafficFunnel?.arrived ?? 0} 人`,
+            filter: { kind: "referral_arrived", label: "实际到场" },
+            help: <>当前新引流客户中实际到店的去重人数</> },
+          { label: "体验数", text: `${trafficFunnel?.experience ?? 0} 人`,
+            filter: { kind: "stage", value: "experience", label: "体验" } },
+          { label: "转化数", text: `${trafficFunnel?.conversion ?? 0} 人`,
+            filter: { kind: "stage", value: "conversion", label: "转化" } },
+          { label: "升单数", text: `${trafficFunnel?.upsell ?? 0} 人`,
+            filter: { kind: "stage", value: "upsell", label: "升单" } },
+          { label: "复购数", text: `${trafficFunnel?.repurchase ?? 0} 人`,
+            filter: { kind: "stage", value: "repurchase", label: "复购" } },
         ]
         : []
   const showTrafficList = query.tab === "overview" && overviewGroup === "traffic"
   const showParticipationOverview = query.tab === "overview" && overviewGroup === "participation"
   const showCourseDealOverviewList = query.tab === "overview" && (overviewGroup === "courses" || overviewGroup === "deals")
   const showTeacherFollowUpList = (query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses")) && query.course_view === "teacher_follow_up"
-  const showInviteListTabs = query.tab === "overview" && overviewGroup === "invite"
-  const showInviteArriveList = showInviteListTabs && (query.invite_view || "arrive") === "arrive"
-  const showInviteDateCards = showInviteArriveList && inviteArriveView === "date"
-  const showInviteInitiatedList = showInviteListTabs && query.invite_view === "initiated"
-  const sortedInviteDetailRecords = inviteDetails.paginatedItems
-  const toggleInviteDetailSort = (field: string) => {
-    setInviteDetailSort(current => current.field === field
-      ? { field, order: current.order === "asc" ? "desc" : "asc" }
-      : { field, order: field === "date" ? "desc" : "asc" })
-  }
-  // 到店明细按整批排序，接口仅返回当前页。
-  const inviteArrivePageCount = arrivalDetails.totalPages
-  const inviteArriveCurrentPage = arrivalDetails.currentPage
-  const inviteArrivePageRows = arrivalDetails.paginatedItems
+  const showInviteList = query.tab === "overview" && overviewGroup === "invite"
+  const inviteTableColumns: TrafficColumnDef[] = [
+    ...(showingInitiatedInvites ? [
+      { key: "date", label: inviteArriveView === "customer" ? "最近发起日期" : "发起日期", width: "w-[104px]", sortField: "date" },
+      { key: "arrive_date", label: "预约到访日期", width: "w-[104px]", sortField: "arrive_date" },
+    ] : []),
+    ...(showingInitiatedInvites ? visibleInviteDetailColumns : visibleInviteColumns)
+      .filter(column => inviteArriveView === "customer" || !["invite_count", "cancel_count", "no_show_count", "arrive_count"].includes(column.key))
+      .map(column => column.key === "invite_count" ? { ...column, label: showingInitiatedInvites ? "发起邀约次数" : "本期预约次数" }
+        : column.key === "cancel_count" ? { ...column, label: "取消次数" }
+          : column.key === "arrive_date" ? { ...column, label: inviteArriveView === "customer" ? "最近预约日期" : "预约到访日期" }
+            : column),
+    ...(inviteArriveView === "date" ? [{ key: "status_label", label: "预约状态", width: "w-[88px]", sortField: "status_label" }] : []),
+  ]
   // 当前生效的筛选（课程数 / 成交量）：显示在列表标题右边，逐个可取消
   const activeFilterChips = useMemo(() => {
     if (showTrafficList) return []
@@ -1510,7 +1634,6 @@ export default function PrincipalPage() {
   const listTableMinWidth = listColumns.reduce((total, column) => total + headerMinWidth(column.key, column.label), 0)
   const toggleTrafficSort = (field: string) => {
     setTrafficPage(1)
-    setInviteArrivePage(1)
     if (trafficSortBy === field) setTrafficSortOrder(order => (order === "asc" ? "desc" : "asc"))
     else { setTrafficSortBy(field); setTrafficSortOrder("asc") }
   }
@@ -1965,9 +2088,22 @@ export default function PrincipalPage() {
           </div>
         )}
 
+      {metadataError && (
+        <div role="alert" className="mt-3 flex items-center gap-3 text-sm text-destructive">
+          统计范围加载失败：{metadataError}
+          <button type="button" className="underline" onClick={() => setMetadataAttempt(value => value + 1)}>重试</button>
+        </div>
+      )}
+      {query.tab === "overview" && !metadataError && !pagination.error && !result && (!metadata || statisticsReady) && (
+        <p role="status" className="mt-3 text-sm text-muted-foreground">
+          {!metadata ? "正在读取可查看的统计范围…" : overviewSlow ? "统计服务响应较慢，仍在计算经营数据…" : "正在读取经营数据…"}
+        </p>
+      )}
       {(error || pagination.error) && query.tab !== "conversion" && (
         <div className="mt-3 rounded-[4px] border border-[#f1d9dc] bg-[#fff8f8] px-3 py-2">
-          <p role="alert" className="text-[12px] text-[#b94a58]">{error || pagination.error}</p>
+          <p role="alert" className="text-[12px] text-[#b94a58]">{error || pagination.error}
+            {pagination.error && <button type="button" className="ml-3 underline" onClick={pagination.refresh}>重新查询</button>}
+          </p>
         </div>
       )}
       {metadata && !personalScope && !teaOrganization && (
@@ -1979,17 +2115,18 @@ export default function PrincipalPage() {
       {!pagination.error && result && query.tab === "overview" && (
         /* 经营概况：引流人数、邀约到店人次、课程与成交。 */
         <div className="mt-4 border-t border-[#f0f0f0] pt-4">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-            {overviewCards.map(card => {
+          {(() => {
+            const renderOverviewCard = (card: typeof overviewCards[number]) => {
               const group = card.group
-              const active = overviewGroup === group
+              const inviteView = card.id === "initiated" ? "initiated" : "arrive"
+              const active = overviewGroup === group && (group !== "invite" || (query.invite_view || "arrive") === inviteView)
               return (
                 <button
                   key={card.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => selectOverviewGroup(group)}
-                  className={`group min-w-0 rounded-[8px] border px-4 py-3.5 text-left transition-all ${active
+                  onClick={() => selectOverviewGroup(group, inviteView)}
+                  className={`group w-full min-w-0 rounded-[8px] border px-4 py-3.5 text-left transition-all ${active
                     ? "border-[#c7d7f7] bg-white shadow-[0_1px_6px_rgba(51,112,255,.07)]"
                     : "border-[#e8eaed] bg-white hover:border-[#d5dbe6] hover:shadow-[0_2px_10px_rgba(31,35,41,.05)]"}`}
                 >
@@ -2017,14 +2154,32 @@ export default function PrincipalPage() {
                   <div className={`mt-2 text-[10.5px] text-[#9aa1a9] ${group === "participation" ? "leading-5" : "truncate"}`} title={card.sub}>{card.sub}</div>
                 </button>
               )
-            })}
-          </div>
+            }
+            const [newLeadCard, ...overallCards] = overviewCards
+            return (
+              <div className="flex flex-col gap-3 xl:grid xl:grid-cols-[minmax(0,1fr)_1px_minmax(0,5fr)] xl:items-stretch xl:gap-4">
+                <div className="min-w-0">
+                  <div className="mb-1.5 text-[11px] text-[#4e535a]">本期新流量</div>
+                  {renderOverviewCard(newLeadCard)}
+                </div>
+                <div className="hidden self-stretch bg-[#e8eaed] xl:block" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="mb-1.5 text-[11px] text-[#8f959e]">本期全量数据（含老客）</div>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+                    {overallCards.map(renderOverviewCard)}
+                  </div>
+                </div>
+              </div>
+            )
+          })()}
 
           {overviewGroup && (
             <div className="mt-3 overflow-hidden rounded-[8px] border border-[#e8eaed] bg-white">
               <div className="flex min-w-0 items-center gap-2 border-b border-[#f2f3f5] bg-[#fafbfc] px-4 py-2">
-                <span className="shrink-0 text-[12px] text-[#646a73]">{overviewCards.find(item => item.id === overviewGroup)?.title ?? overviewCards.find(item => item.group === overviewGroup)?.title}明细</span>
-                <span className="shrink-0 text-[11px] text-[#b0b5bb]">{showParticipationOverview ? "按下面的维度筛选统计" : "按下面的维度筛选列表"}</span>
+                <span className="shrink-0 text-[12px] text-[#646a73]">{overviewCards.find(item => item.id === (showingInitiatedInvites && overviewGroup === "invite" ? "initiated" : overviewGroup))?.title}明细</span>
+                <span className="shrink-0 text-[11px] text-[#b0b5bb]">
+                  {overviewGroup === "traffic" ? "仅本期新引流客户" : "含新老客户"} · {showParticipationOverview ? "按下面的维度筛选统计" : "按下面的维度筛选列表"}
+                </span>
                 {(breakdownPicks.length > 0 || trafficQuickFilter || query.course_deal) && (
                   <button type="button" onClick={resetPanel} className="ml-auto shrink-0 text-[11px] text-[#8f959e] hover:text-[#3370ff]">清除全部</button>
                 )}
@@ -2132,7 +2287,7 @@ export default function PrincipalPage() {
                   </div>
                 </div>
               )}
-              {overviewGroup !== "traffic" && panelMetrics.length > 0 && (
+              {panelMetrics.length > 0 && (
                 <div className="flex flex-wrap border-t border-[#f2f3f5] bg-[#fcfcfd]">
                   {panelMetrics.map(item => {
                     const secondaryActive = !!item.secondaryCourseDeal && query.course_deal === item.secondaryCourseDeal.value
@@ -2142,7 +2297,7 @@ export default function PrincipalPage() {
                         ? breakdownPicks.includes(item.pick)
                         : (!!item.courseDeal && query.course_deal === item.courseDeal) || secondaryActive
                     // 显示 0 的指标点了也只会筛出空列表，就不做成可点
-                    const metricIsZero = Number(String(item.text).trim().split(/\s+/)[0]) === 0
+                    const metricIsZero = item.text === "—" || Number(String(item.text).trim().split(/\s+/)[0]) === 0
                     const clickable = (!!item.filter || !!item.pick || !!item.courseDeal) && !metricIsZero
                     const handleClick = item.filter
                       ? () => toggleTrafficQuickFilter(item.filter!)
@@ -2151,14 +2306,13 @@ export default function PrincipalPage() {
                         : item.courseDeal
                           ? () => update({ course_deal: active ? "" : item.courseDeal })
                           : undefined
-                    const isInitiatedMetric = item.label === "发起邀约人数"
-                    const chipClass = `min-w-[104px] flex-1 border-r border-[#f2f3f5] px-4 py-2.5 text-left last:border-r-0 ${
+                    const chipClass = `${item.wrapLabel ? "min-w-[152px]" : "min-w-[104px]"} flex flex-1 flex-col items-start justify-start border-r border-[#f2f3f5] px-4 py-2.5 text-left last:border-r-0 ${
                       clickable ? "cursor-pointer hover:bg-[#f7f8fa]" : "cursor-default"
-                    } ${active ? "bg-[#f0f5ff]" : isInitiatedMetric ? "bg-[#f0f2f5]" : ""}`
+                    } ${active ? "bg-[#f0f5ff]" : ""}`
                     const chipBody = (
                       <>
                         <div className="flex min-w-0 items-center gap-1 text-[11px] text-[#8f959e]">
-                          <span className="truncate" title={item.hint ?? item.label}>{item.label}</span>
+                          <span className={item.wrapLabel ? "break-words" : "truncate"} title={item.hint ?? item.label}>{item.label}</span>
                           {item.help && <HelpTip width={196}>{item.help}</HelpTip>}
                         </div>
                         {item.secondaryCourseDeal ? (
@@ -2203,6 +2357,12 @@ export default function PrincipalPage() {
                   })}
                 </div>
               )}
+              {ageCountDate && (
+                <p className="border-t border-[#f2f3f5] bg-[#fcfcfd] px-4 py-2 text-[12px] leading-relaxed text-[#646a73]">
+                  <span className="mr-2 font-medium">新老判定</span>{" "}
+                  此前到过店算老人，否则算新人（人数看期间首日，次数看{ageCountDate}）。
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -2225,45 +2385,24 @@ export default function PrincipalPage() {
 
       {/* 与「自定义筛选」的结果区一致：带 0.5px 边框的容器 + 表头栏 */}
       {showParticipationOverview && <MemberParticipationList query={listQuery} period={dateSummary} showOwners={showParticipationOwners}
+        previewMembers={result?.previewParticipationMembers} enabled={hasCurrentResult}
         busy={busy} exportDisabled={busy || pagination.loading || !!pagination.error || !hasCurrentResult} onExport={download}
         onOpenCustomer={customerId => { setDetailCourseId(""); setDetailCustomerId(customerId) }} />}
-      {showInviteDateCards && <div ref={listCardRef}>
-        <InviteArrivalDateList
-          query={listQuery}
-          period={dateSummary}
-          busy={busy}
-          exportDisabled={busy || pagination.loading || !!pagination.error || !hasCurrentResult}
-          onExport={download}
-          onViewChange={value => { setInviteArriveView(value); setInviteArrivePage(1) }}
-          onInviteViewChange={value => {
-            setSortBy("")
-            setQuery(current => ({ ...current, invite_view: value }))
-          }}
-          onOpenCustomer={customerId => { setDetailCourseId(""); setDetailCustomerId(customerId) }}
-        />
-      </div>}
-      {!showParticipationOverview && !showInviteDateCards && <div ref={listCardRef} className={participantTableView ? "mt-4" : "mt-4 min-h-[640px] overflow-hidden border-[0.5px] border-[#eceef0] bg-white"}>
-        {(query.tab === "courses" || showInviteListTabs || (query.tab === "overview" && overviewGroup === "courses")) && (
+      {!showParticipationOverview && <div ref={listCardRef} className={participantTableView ? "mt-4" : "mt-4 min-h-[640px] overflow-hidden border-[0.5px] border-[#eceef0] bg-white"}>
+        {(query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses")) && (
           <div className="flex flex-wrap items-center gap-4 border-b border-[#eceef0] px-3.5 py-2">
-            {/* 分段控件：浅灰底槽 + 白底选中（细阴影），比下划线明显，又不像蓝底那样抢视觉 */}
-            <div className="flex items-center gap-[3px] rounded-[6px] bg-[#f2f3f5] p-[3px]" role="tablist" aria-label={showInviteListTabs ? "邀约列表类型" : "课程列表类型"}>
-              {(showInviteListTabs
-                ? ([{ value: "arrive", label: "邀约到店" }, { value: "initiated", label: "发起邀约" }] as const)
-                : ([{ value: "course", label: "课程记录" }, { value: "participant", label: "参与者" }, ...(metadata?.can_view_follow_up ? [{ value: "teacher_follow_up" as const, label: "老师跟进" }] : [])] as const)
-              ).map(item => {
-                const selected = showInviteListTabs
-                  ? (query.invite_view || "arrive") === item.value
-                  : (query.course_view || "course") === item.value
+            <div className="flex items-center gap-[3px] rounded-[6px] bg-[#f2f3f5] p-[3px]" role="tablist" aria-label="课程列表类型">
+              {([{ value: "course", label: "课程记录" }, { value: "participant", label: "参与者" },
+                ...(metadata?.can_view_follow_up ? [{ value: "teacher_follow_up" as const, label: "老师跟进" }] : [])] as const).map(item => {
+                const selected = (query.course_view || "course") === item.value
                 return (
                   <button key={item.value} type="button" role="tab" aria-selected={selected}
                     className={`h-7 rounded-[4px] px-3.5 text-[12px] transition-colors ${selected
                       ? "bg-white text-[#1f2329] shadow-[0_1px_3px_rgba(31,35,41,.12)]"
-                      : "text-[#4e535a] hover:text-[#1f2329]"}`}
+                      : "text-[#8f959e] hover:text-[#4e535a]"}`}
                     onClick={() => {
                       setSortBy("")
-                      setQuery(current => showInviteListTabs
-                        ? { ...current, invite_view: item.value as "arrive" | "initiated" }
-                        : { ...current, course_view: item.value as "course" | "participant" | "teacher_follow_up", participant_scope: "" })
+                      setQuery(current => ({ ...current, course_view: item.value, participant_scope: "" }))
                     }}>{item.label}</button>
                 )
               })}
@@ -2273,14 +2412,13 @@ export default function PrincipalPage() {
         <div className="flex items-center justify-between gap-3 border-b-[0.5px] border-[#f0f0f0] px-3.5 py-2.5">
           <div className="flex min-w-0 items-baseline gap-2">
             <div className="truncate text-[13px] font-medium text-[#2b2f36]">{dateSummary} · {showTrafficList ? "引流客户" : listUnitLabel}</div>
-            {hasCurrentResult && (
+            {(showInviteList ? inviteRecordsReady : hasCurrentResult && (!showTrafficList || trafficListLoaded)) && (
               <span className="shrink-0 text-[12px] text-[#8f959e]">
-                {showInviteInitiatedList
-                  ? `共 ${inviteInitiatorRows.length} 位邀约人 · ${inviteInitiatedTotal} 人次`
-                  : `共 ${showInviteArriveList ? arrivalDetails.totalItems : showTrafficList ? trafficDetails.totalItems : pagination.totalItems} ${participantTableView ? "堂" : "条"}`}
+                {showInviteList ? `共 ${inviteRecords.totalItems} ${inviteArriveView === "customer" ? "人" : "条"}`
+                  : `共 ${showTrafficList ? trafficDetails.totalItems : pagination.totalItems} ${participantTableView ? "堂" : "条"}`}
               </span>
             )}
-            {pagination.loading && <span className="shrink-0 text-[11px] text-[#b0b5bb]">查询中…</span>}
+            {!showInviteList && pagination.loading && (query.tab !== "overview" || result) && <span className="shrink-0 text-[11px] text-[#b0b5bb]">查询中…</span>}
             {showTrafficList && trafficQuickFilter && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-[3px] bg-[#f0f5ff] px-2 py-0.5 text-[11px] text-[#3370ff]">
                 已筛选：{trafficQuickFilter.label}
@@ -2295,21 +2433,21 @@ export default function PrincipalPage() {
               </span>
             ))}
           </div>
-          {showInviteInitiatedList ? null : showInviteArriveList ? (
+          {showInviteList ? (
             <div className="flex shrink-0 items-center gap-2">
               <ColumnSettings
-                config={listInviteColumns}
-                onChange={changeInviteColumns}
-                onReset={defaultInviteColumns}
+                config={showingInitiatedInvites ? listInitiatedColumns : listInviteColumns}
+                onChange={showingInitiatedInvites ? changeInitiatedColumns : changeInviteColumns}
+                onReset={showingInitiatedInvites ? defaultInitiatedColumns : defaultInviteColumns}
                 resetLabel="恢复默认"
                 maxColumns={15}
               />
               <SelectDropdown
                 size="sm"
-                className="w-[196px]"
+                className="w-[96px]"
                 value={inviteArriveView}
-                options={[{ value: "customer", label: "单个客户仅显示一次" }, { value: "date", label: "按日期显示每条邀约记录" }]}
-                onChange={value => { setInviteArriveView(value as "customer" | "date"); setInviteArrivePage(1) }}
+                options={[{ value: "customer", label: "按人" }, { value: "date", label: "按次数" }]}
+                onChange={value => { setTrafficSortBy(""); setInviteArriveView(value as "customer" | "date") }}
                 buttonClassName="!h-7 !rounded-[4px] !border !border-[#dee0e3] !bg-white !px-2.5 !text-[12px] !text-[#4e535a] !shadow-none"
                 dropdownWidth={196}
               />
@@ -2401,74 +2539,33 @@ export default function PrincipalPage() {
 
         {query.tab === "conversion" && !hasCurrentResult ? (
           <div className="py-24 text-center text-[13px] text-[#8f959e]">点「查询」按当前范围与规则出结果</div>
-        ) : showInviteInitiatedList ? (
+        ) : showInviteList ? (
           <>
             <div className="overflow-x-auto">
-              <Table className="w-full table-fixed" style={{ minWidth: 720 }}>
+              <Table className="w-full table-fixed" style={{ minWidth: Math.max(720, inviteTableColumns.length * 88) }}>
                 <TableHeader className="bg-[#fafafa] [&_tr]:border-[#f0f0f0]">
                   <TableRow className="h-9 bg-[#fafafa] hover:bg-[#fafafa]">
-                    <TableHead className="w-[24%] pl-4 text-[11px] font-normal text-[#646a73]">邀约人</TableHead>
-                    <TableHead className="w-[15%] text-right text-[11px] font-normal text-[#646a73]">邀约人次</TableHead>
-                    <TableHead className="w-[15%] text-right text-[11px] font-normal text-[#646a73]">取消人次</TableHead>
-                    <TableHead className="w-[15%] text-right text-[11px] font-normal text-[#646a73]">未到场人次</TableHead>
-                    <TableHead className="w-[15%] text-right text-[11px] font-normal text-[#646a73]">已到场人次</TableHead>
-                    <TableHead className="w-[16%] pr-4 text-right text-[11px] font-normal text-[#646a73]">邀约明细</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {inviteInitiatorRows.map(item => (
-                    <TableRow key={item.key} className="h-11 border-[#f0f0f0] text-[12px] hover:bg-[#f7f8fa]">
-                      <TableCell className={`pl-4 font-medium ${item.label === "未配置" ? "text-[#a8adb5]" : "text-[#2b2f36]"}`}>{item.label}</TableCell>
-                      <TableCell className="text-right tabular-nums text-[#2b2f36]">{item.initiated_count}</TableCell>
-                      <TableCell className="text-right tabular-nums text-[#4e535a]">{item.cancel_count ?? 0}</TableCell>
-                      <TableCell className="text-right tabular-nums text-[#4e535a]">{item.no_show_count ?? 0}</TableCell>
-                      <TableCell className="text-right tabular-nums text-[#4e535a]">{item.arrive_count ?? 0}</TableCell>
-                      <TableCell className="pr-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setInviteDetailSort({ field: "date", order: "desc" })
-                            setExpandInviteDetail(false)
-                            setInviteDetail({ key: item.key, label: item.label })
-                          }}
-                          className="text-[12px] text-[#3370ff] hover:text-[#245be8]"
-                        >
-                          查看
-                        </button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-            {!inviteInitiatorRows.length && (
-              <div className="py-16 text-center text-sm text-muted-foreground">所选时间范围内暂无发起邀约记录</div>
-            )}
-          </>
-        ) : showInviteArriveList ? (
-          <>
-            <div className="overflow-x-auto">
-              <Table className="w-full table-fixed" style={{ minWidth: Math.max(720, visibleInviteColumns.length * 88) }}>
-                <TableHeader className="bg-[#fafafa] [&_tr]:border-[#f0f0f0]">
-                  <TableRow className="h-9 bg-[#fafafa] hover:bg-[#fafafa]">
-                    {visibleInviteColumns.map((column, index) => (
+                    {inviteTableColumns.map((column, index) => (
                       <TrafficSortHead
                         key={column.key}
                         label={column.label}
                         field={column.sortField}
                         width={column.width}
                         align={column.align}
-                        className={`${index === 0 ? "!pl-4 !pr-1" : ""} ${index === visibleInviteColumns.length - 1 ? "!pr-4" : ""}`}
+                        className={`${index === 0 ? "!pl-4 !pr-1" : ""} ${index === inviteTableColumns.length - 1 ? "!pr-4" : ""}`}
                       />
                     ))}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {inviteArrivePageRows.map(customer => (
-                    <TableRow key={`${customer.id ?? customer.name}:${"arrival_id" in customer ? customer.arrival_id : "once"}`} className="h-11 border-[#f0f0f0] text-[12px] last:border-b-0 hover:bg-[#f7f8fa]">
-                      {visibleInviteColumns.map((column, index) => {
-                        const isLast = index === visibleInviteColumns.length - 1
+                  {(inviteRecordsReady ? inviteRecords.paginatedItems : []).map(customer => (
+                    <TableRow key={customer.id} className="h-11 border-[#f0f0f0] text-[12px] last:border-b-0 hover:bg-[#f7f8fa]">
+                      {inviteTableColumns.map((column, index) => {
+                        const isLast = index === inviteTableColumns.length - 1
                         const base = `${expandTrafficCells ? "whitespace-normal break-words py-2 align-top" : "h-11 overflow-hidden py-0"} text-[12px] ${column.align === "right" ? "text-right tabular-nums" : ""} ${index === 0 ? "pl-4 pr-1" : "px-3"} ${isLast ? "pr-4" : ""}`
+                        if (column.key === "date" || column.key === "status_label") {
+                          return <TableCell key={column.key} className={base}>{customer[column.key] || <EmptyValue />}</TableCell>
+                        }
                         if (column.key === "arrive_date") {
                           return (
                             <TableCell key={column.key} className={`${base} py-1`}>
@@ -2489,7 +2586,7 @@ export default function PrincipalPage() {
                               {customer.id && customer.name ? (
                                 <button
                                   type="button"
-                                  onClick={() => { setDetailCourseId(""); setDetailCustomerId(String(customer.id)) }}
+                                  onClick={() => { setDetailCourseId(""); setDetailCustomerId(customer.customer_id) }}
                                   className="max-w-full truncate text-left hover:text-[#3370ff] hover:underline focus-visible:rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#3370ff]"
                                   title={customer.name}
                                 >
@@ -2558,18 +2655,23 @@ export default function PrincipalPage() {
                 </TableBody>
               </Table>
             </div>
-            {arrivalDetails.error && <div className="py-4 text-center text-sm text-destructive">{arrivalDetails.error}</div>}
-            {!arrivalDetails.totalItems && !arrivalDetails.loading && !arrivalDetails.error && (
-              <div className="py-16 text-center text-sm text-muted-foreground">所选时间范围内暂无到店记录</div>
+            {inviteRecords.error && <div role="alert" className="py-4 text-center text-sm text-destructive">
+              {inviteRecords.error}<button type="button" className="ml-3 underline" onClick={inviteRecords.refresh}>重试</button>
+            </div>}
+            {!inviteRecordsReady && !inviteRecords.error && (
+              <div role="status" className="py-16 text-center text-sm text-muted-foreground">正在读取{listUnitLabel}…</div>
             )}
-            <PaginationBar
-              currentPage={inviteArriveCurrentPage}
-              totalPages={inviteArrivePageCount}
-              totalItems={arrivalDetails.totalItems}
-              startIndex={arrivalDetails.startIndex}
-              endIndex={arrivalDetails.endIndex}
-              onPageChange={setInviteArrivePage}
-            />
+            {inviteRecordsReady && !inviteRecords.totalItems && (
+              <div className="py-16 text-center text-sm text-muted-foreground">所选时间范围内暂无{listUnitLabel}</div>
+            )}
+            {inviteRecordsReady && <PaginationBar
+              currentPage={inviteRecords.currentPage}
+              totalPages={inviteRecords.totalPages}
+              totalItems={inviteRecords.totalItems}
+              startIndex={inviteRecords.startIndex}
+              endIndex={inviteRecords.endIndex}
+              onPageChange={inviteRecords.goToPage}
+            />}
           </>
         ) : showTrafficList ? (
           <>
@@ -2605,16 +2707,19 @@ export default function PrincipalPage() {
                 </TableBody>
               </Table>
             </div>
-            {trafficDetails.error && <div className="py-4 text-center text-sm text-destructive">{trafficDetails.error}</div>}
-            {!trafficDetails.totalItems && !trafficDetails.loading && !trafficDetails.error && <div className="py-16 text-center text-sm text-muted-foreground">暂无符合条件的数据</div>}
-            <PaginationBar
+            {trafficListReady && !trafficListLoaded && !trafficDetails.error && <div role="status" className="py-4 text-center text-sm text-muted-foreground">正在读取客户名单…</div>}
+            {trafficListReady && trafficDetails.error && <div role="alert" className="py-4 text-center text-sm text-destructive">{trafficDetails.error}
+              <button type="button" className="ml-3 underline" onClick={trafficDetails.refresh}>重试</button>
+            </div>}
+            {trafficListLoaded && !trafficDetails.totalItems && <div className="py-16 text-center text-sm text-muted-foreground">暂无符合条件的数据</div>}
+            {trafficListLoaded && <PaginationBar
               currentPage={trafficCurrentPage}
               totalPages={trafficPageCount}
               totalItems={trafficDetails.totalItems}
               startIndex={trafficDetails.startIndex}
               endIndex={trafficDetails.endIndex}
               onPageChange={setTrafficPage}
-            />
+            />}
           </>
         ) : participantTableView && !pagination.error ? (
           <>
@@ -2773,106 +2878,11 @@ export default function PrincipalPage() {
       </div>}
       </section>
 
-    <Dialog open={!!inviteDetail} onOpenChange={open => { if (!open) setInviteDetail(null) }}>
-      <DialogContent initialFocus={false} className="flex h-[86vh] max-h-[86vh] w-[1180px] max-w-[98vw] flex-col gap-0 overflow-hidden rounded-[10px] border border-[#e6e8eb] bg-white p-0 shadow-[0_16px_48px_rgba(31,35,41,.14)]">
-        <DialogHeader className="border-b border-[#eceef1] bg-white px-4 py-4">
-          <div className="flex items-end justify-between gap-4">
-            <div>
-              <DialogTitle className="text-[16px] font-medium leading-5 text-[#1f2329]">邀约明细 · <span className={inviteDetail?.label === "未配置" ? "text-[#a8adb5]" : ""}>{inviteDetail?.label || ""}</span></DialogTitle>
-              <p className="mt-1 text-[12.5px] leading-5 text-[#858b94]">共 {inviteDetails.totalItems} 条记录 · 按邀约创建日期统计</p>
-            </div>
-            <div className="flex shrink-0 items-end gap-2">
-              <ColumnSettings
-                config={listInitiatedColumns}
-                onChange={changeInitiatedColumns}
-                onReset={defaultInitiatedColumns}
-                resetLabel="恢复默认"
-                maxColumns={15}
-              />
-              <button
-                type="button"
-                onClick={downloadInviteDetail}
-                disabled={busy || !inviteDetails.totalItems}
-                className="flex h-7 shrink-0 items-center gap-1 rounded-[5px] border border-[#dfe2e6] bg-white px-3 text-[12.5px] font-normal text-[#4e535a] hover:bg-[#f5f6f7] disabled:opacity-50"
-              >
-                <Download className="h-3.5 w-3.5" />{busy ? "导出中" : "导出"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpandInviteDetail(current => !current)}
-                className="flex h-7 shrink-0 items-center rounded-[5px] border border-[#dfe2e6] bg-white px-3 text-[12.5px] font-normal text-[#4e535a] hover:bg-[#f5f6f7]"
-              >
-                {expandInviteDetail ? "缩略" : "展开"}
-              </button>
-            </div>
-          </div>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 overflow-hidden bg-white p-4">
-          <div className="h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain rounded-[7px] border border-[#e5e8ec] bg-white">
-          <Table className="w-full table-fixed">
-            <TableHeader className="sticky top-0 z-10 bg-[#f7f8fa] [&_tr]:border-[#e8eaed]">
-              <TableRow className="h-10 bg-[#f7f8fa] hover:bg-[#f7f8fa]">
-                {[{ key: "date", label: "发起邀约", width: "w-[96px]" }, { key: "visit_date", label: "邀约到店", width: "w-[96px]" }, ...visibleInviteDetailColumns, { key: "status_label", label: "邀约状态", width: "w-[90px]" }].map((column, index) => (
-                  <TableHead key={column.key} className={`h-auto min-h-10 ${column.width} px-2 py-2 text-[11px] font-medium leading-4 text-[#5f6670] ${index === 0 ? "pl-4" : ""}`}>
-                    <button type="button" onClick={() => toggleInviteDetailSort(column.key)} className="inline-flex max-w-full items-center gap-1 hover:text-[#2b2f36]" title={`按${column.label}排序`}>
-                      <span className="whitespace-normal break-keep text-left">{column.label}</span>
-                      <span className="inline-flex shrink-0 flex-col leading-none">
-                        <span className={`text-[8px] leading-[7px] ${inviteDetailSort.field === column.key && inviteDetailSort.order === "asc" ? "text-[#2b2f36]" : "text-[#d0d3d6]"}`}>▲</span>
-                        <span className={`text-[8px] leading-[7px] ${inviteDetailSort.field === column.key && inviteDetailSort.order === "desc" ? "text-[#2b2f36]" : "text-[#d0d3d6]"}`}>▼</span>
-                      </span>
-                    </button>
-                  </TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {sortedInviteDetailRecords.map(record => (
-                <TableRow key={record.id || `${record.date}-${record.customer_id}`} className="min-h-11 border-[#eef0f2] hover:bg-[#fafbfc]">
-                  <TableCell className="pl-4 text-[12px] tabular-nums text-[#5f6670]">{record.date}</TableCell>
-                  <TableCell className="px-2 text-[12px] tabular-nums text-[#5f6670]">{record.visit_date || <EmptyValue />}</TableCell>
-                  {visibleInviteDetailColumns.map(column => {
-                    const raw = record[column.key as keyof InviteInitiatedRecord]
-                    const text = Array.isArray(raw) ? raw.join("、") : String(raw ?? "")
-                    const isNumber = column.align === "right"
-                    return (
-                      <TableCell key={column.key} className={`${expandInviteDetail ? "whitespace-normal break-words py-2.5 align-top" : "h-11 overflow-hidden py-0"} px-2 text-[12px] ${isNumber ? "text-right tabular-nums" : ""} ${text === "未配置" ? "text-[#a8adb5]" : "text-[#454b54]"}`}>
-                        {column.key === "name" && record.customer_id ? (
-                          <button
-                            type="button"
-                            onClick={() => { setInviteDetail(null); setDetailCustomerId(record.customer_id) }}
-                            className={`${expandInviteDetail ? "whitespace-normal break-words" : "block max-w-full truncate"} text-left text-[#2b2f36] hover:underline`}
-                            title={`查看${record.name}的客户详情`}
-                          >
-                            {record.name}
-                          </button>
-                        ) : text ? (
-                          <span className={expandInviteDetail ? "whitespace-normal break-words" : "block max-w-full truncate"} title={text}>{text}</span>
-                        ) : <EmptyValue />}
-                      </TableCell>
-                    )
-                  })}
-                  <TableCell className={`px-2 text-[12px] ${record.status === "arrived" ? "text-[#2f8f57]" : record.status === "cancelled" ? "text-[#8f959e]" : "text-[#b26b24]"}`}>
-                    {record.status_label}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          {inviteDetails.error && <div className="py-4 text-center text-sm text-destructive">{inviteDetails.error}</div>}
-          {!inviteDetails.totalItems && !inviteDetails.error && (
-            <div className="py-14 text-center text-[13px] text-muted-foreground">{inviteDetails.loading ? "加载中…" : "暂无明细"}</div>
-          )}
-          </div>
-        </div>
-        <PaginationBar currentPage={inviteDetails.currentPage} totalPages={inviteDetails.totalPages}
-          totalItems={inviteDetails.totalItems} startIndex={inviteDetails.startIndex}
-          endIndex={inviteDetails.endIndex} onPageChange={inviteDetails.goToPage} />
-      </DialogContent>
-    </Dialog>
-
     <Dialog open={!!detailCustomerId} onOpenChange={open => { if (!open) setDetailCustomerId("") }}>
       <DialogContent initialFocus={false} className="flex max-h-[90vh] max-w-[1180px] flex-col overflow-hidden p-0">
-        <DetailView selectedCustomerId={detailCustomerId} onClearSelection={() => setDetailCustomerId("")} hideSearch defaultTab="healing" principalCourse={detailCourseId} principalParticipant={(query.course_view === "participant" || !!detailCourseId) && (query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses"))} />
+        <Suspense fallback={<p role="status" className="p-5 text-sm text-muted-foreground">正在打开客户详情…</p>}>
+          <DetailView selectedCustomerId={detailCustomerId} onClearSelection={() => setDetailCustomerId("")} hideSearch defaultTab="healing" principalCourse={detailCourseId} principalParticipant={(query.course_view === "participant" || !!detailCourseId) && (query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses"))} />
+        </Suspense>
       </DialogContent>
     </Dialog>
 

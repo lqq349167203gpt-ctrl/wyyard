@@ -1,4 +1,4 @@
-"""组织所属引流人的全部客户，按活动发生日期统计跨组织参与情况。"""
+"""组织内活动和个人引流客户的参与统计。"""
 
 import json
 from datetime import date
@@ -85,41 +85,50 @@ def test_empty_members_do_not_load_other_organizations_activities(monkeypatch):
 
 
 @pytest.mark.parametrize("picks", [[], ["participation_type:gcs", "participation_person:client-shared"]])
-@pytest.mark.parametrize("organization_id, expected_participants", [("a", 1), ("b", 1), ("", 2)])
-def test_overview_uses_referred_clients_of_selected_organizations_not_the_members_themselves(
-    monkeypatch, organization_id, expected_participants, picks,
+@pytest.mark.parametrize("organization_id, expected_ids, expected_owner_count", [
+    ("a", {"client-shared", "client-a", "guest"}, 1),
+    ("b", {"client-shared", "client-b"}, 1),
+    ("", {"client-shared", "client-a", "client-b", "guest"}, 2),
+])
+def test_overview_uses_all_attendees_of_selected_organizations(
+    monkeypatch, organization_id, expected_ids, expected_owner_count, picks,
 ):
     orgs = [NS(id="a", name="甲", member_ids=["shared", "m1", "deleted"], referrer_mode="member"),
             NS(id="b", name="乙", member_ids=["shared", "m2"], referrer_mode="member")]
-    people = {cid: NS(id=cid, nickname=cid, name="", referrer="其他引流人") for cid in ("shared", "m1", "m2")}
+    hidden_org = NS(id="hidden", name="不可见组织", member_ids=["hidden-teacher"])
+    people = {cid: NS(id=cid, nickname=cid, name="", referrer="") for cid in ("shared", "m1", "m2", "guest")}
     people.update({cid: NS(id=cid, nickname=cid, name="", referrer=referrer, referral_date=referral_date)
                    for cid, referrer, referral_date in (("client-shared", "shared", "2025-01-01"),
                                                        ("client-a", "m1", "2026-01-01"),
                                                        ("client-b", "m2", ""))})
     permissions = {"customer_access": {"transaction_access": "none"}}
-    monkeypatch.setattr(service, "collect_data", lambda _: (orgs, permissions, [], []))
     monkeypatch.setattr(service, "scope", lambda _: (orgs, people, permissions))
-    monkeypatch.setattr(service.customer_service, "list_customers", lambda: list(people.values()))
+    monkeypatch.setattr(service.organization_service, "list_organizations", lambda: [*orgs, hidden_org])
+    monkeypatch.setattr(course_service, "list_courses", lambda: [])
+    monkeypatch.setattr(course_type_service, "list_course_types", lambda: [])
     monkeypatch.setattr(service.visit_service, "list_basic_visits", lambda _: [])
-    install_activities(monkeypatch, {"gcs": [activity(
-        id="other-org-activity", organization_id="hidden", owner_id="client-shared",
-        participant_ids=["client-shared", "client-a", "client-b", "shared", "m1", "m2", "deleted", "guest"],
-    )]}, {"2026-01-15": set(people) | {"deleted", "guest"}})
+    install_activities(monkeypatch, {"gcs": [
+        activity(id="activity-a", teacher_ids=["m1"], owner_id="client-shared", participant_ids=["client-a", "guest"]),
+        activity(id="activity-b", teacher_ids=["m2"], owner_id="client-shared", participant_ids=["client-b"]),
+        activity(id="hidden-activity", name="不可见活动", teacher_ids=["hidden-teacher"], owner_id="guest",
+                 participant_ids=["shared"]),
+    ]}, {"2026-01-15": set(people)})
 
     result = service.analyze(NS(state=NS(user_id="test", user_role="超级管理员")), PrincipalQuery(
         organization_id=organization_id, date_from=date(2026, 1, 1), date_to=date(2026, 1, 31), breakdown=picks,
     ))
 
-    assert result["summary"]["活动案主次数"] == 1
+    expected_participants = len(expected_ids) - 1
+    assert result["summary"]["活动案主次数"] == expected_owner_count
     assert result["summary"]["活动参与者次数"] == expected_participants
-    assert result["summary"]["活动参与次数"] == 1 + expected_participants
-    assert result["summary"]["课程数"] == 0
+    assert result["summary"]["活动参与次数"] == expected_owner_count + expected_participants
+    assert result["summary"]["课程数"] == expected_owner_count
+    assert result["summary"]["到场人数"] == expected_participants
     totals = result["breakdown"]["participation"]["totals"]
-    assert totals["count"] == (1 if picks else 1 + expected_participants)
-    assert totals["people"] == (1 if picks else 1 + expected_participants)
-    assert result["items"] == []
-    assert "other-org-activity" not in json.dumps(result)
-    assert {row["id"] for row in result["breakdown"]["participation"]["members"]} <= {"client-shared", "client-a", "client-b"}
+    assert totals["count"] == (expected_owner_count if picks else expected_owner_count + expected_participants)
+    assert totals["people"] == (1 if picks else len(expected_ids))
+    assert "不可见活动" not in json.dumps(result, ensure_ascii=False)
+    assert {row["id"] for row in result["breakdown"]["participation"]["members"]} == expected_ids
 
 
 def test_unavailable_organization_is_rejected_before_member_aggregation(monkeypatch):
@@ -131,7 +140,7 @@ def test_unavailable_organization_is_rejected_before_member_aggregation(monkeypa
 
 
 @pytest.mark.parametrize("referrer_mode", ["member", "selected", "all"])
-def test_participation_uses_activity_dates_for_all_historical_referred_clients_and_shares_detail_export(
+def test_organization_participation_uses_activity_dates_and_shares_detail_export_regardless_of_referrer_mode(
     monkeypatch, referrer_mode,
 ):
     people = {cid: NS(id=cid, nickname=name, name="", referrer=referrer, referral_date=day)
@@ -143,12 +152,14 @@ def test_participation_uses_activity_dates_for_all_historical_referred_clients_a
                   ("other", "其他范围客户", "其他引流人", "2026-01-01"),
                   ("unassigned", "未配置引流人", "", "2026-01-01"),
               )}
-    org = NS(id="org", name="所选组织", member_ids=["ref"], referrer_mode=referrer_mode,
+    org = NS(id="org", name="所选组织", member_ids=["ref", "teacher"], referrer_mode=referrer_mode,
              referrer_ids=["ref"], include_unassigned_referrers=False)
     permissions = {"principal_scope": "all", "customer_access": {"transaction_access": "none"}}
-    monkeypatch.setattr(service, "collect_data", lambda *_a, **_kw: ([org], permissions, [], []))
     monkeypatch.setattr(service, "scope", lambda _: ([org], people, permissions))
     monkeypatch.setattr(service.customer_service, "list_customers", lambda: list(people.values()))
+    monkeypatch.setattr(service.organization_service, "list_organizations", lambda: [org])
+    monkeypatch.setattr(course_service, "list_courses", lambda: [])
+    monkeypatch.setattr(course_type_service, "list_course_types", lambda: [])
     monkeypatch.setattr(service.visit_service, "list_basic_visits", lambda _: [])
     install_activities(monkeypatch, {"gcs": [
         activity(id="start", date="2026-01-01", owner_id="old", participant_ids=["new", "ref", "unassigned", "other"]),
@@ -157,13 +168,16 @@ def test_participation_uses_activity_dates_for_all_historical_referred_clients_a
         activity(id="after", date="2026-02-01", owner_id="old"),
         activity(id="absent", date="2026-01-16", owner_id="old"),
     ]}, {day: set(people) for day in ("2025-12-31", "2026-01-01", "2026-01-31", "2026-02-01")})
+    for _, _, loader in statistics.COURSE_ACTIVITY_TYPES:
+        for record in loader():
+            record.teacher_ids = ["teacher"]
     request = NS(state=NS(user_id="test", user_role="超级管理员"))
     query = PrincipalQuery(organization_id="org", date_from=date(2026, 1, 1), date_to=date(2026, 1, 31))
     result = service.analyze(request, query)
-    expected_ids = {"old", "new", "undated"} | ({"other"} if referrer_mode == "all" else set())
+    expected_ids = {"old", "new", "undated", "other", "unassigned", "ref"}
     participation = result["breakdown"]["participation"]
     assert {row["id"] for row in participation["members"]} == expected_ids
-    assert result["summary"]["活动参与次数"] == participation["overall"]["count"] == (6 if referrer_mode == "all" else 5)
+    assert result["summary"]["活动参与次数"] == participation["overall"]["count"] == 8
     assert participation["overall"]["people"] == len(expected_ids)
     assert result["summary"]["引流人数"] == (2 if referrer_mode == "all" else 1)
     old = next(row for row in participation["members"] if row["id"] == "old")
@@ -178,7 +192,7 @@ def test_participation_uses_activity_dates_for_all_historical_referred_clients_a
     exported = principal_api.export(query.model_copy(update={"export_group": "participation"}), request)
     assert len(exported["rows"]) == result["summary"]["活动参与次数"]
     assert {row[0] for row in exported["rows"]} == {people[cid].nickname for cid in expected_ids}
-    assert "不限制引流日期" in result["notice"]
+    assert "不限制客户的引流人" in result["notice"]
 
 
 @pytest.fixture

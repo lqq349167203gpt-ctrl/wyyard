@@ -34,16 +34,16 @@ export function InviteArrivalDateList({ query, period, busy, exportDisabled, onE
   })
 
   return (
-    <section aria-label="邀约到店日期列表" aria-busy={pagination.loading} className="mt-4">
+    <section aria-label="到访安排日期列表" aria-busy={pagination.loading} className="mt-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-0.5">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-[3px] rounded-[6px] bg-[#f2f3f5] p-[3px]" role="tablist" aria-label="邀约列表类型">
-            <button type="button" role="tab" aria-selected className="h-7 rounded-[4px] bg-white px-3.5 text-[12px] text-[#1f2329] shadow-[0_1px_3px_rgba(31,35,41,.12)]">邀约到店</button>
+            <button type="button" role="tab" aria-selected className="h-7 rounded-[4px] bg-white px-3.5 text-[12px] text-[#1f2329] shadow-[0_1px_3px_rgba(31,35,41,.12)]">到访安排</button>
             <button type="button" role="tab" aria-selected={false} onClick={() => onInviteViewChange("initiated")}
               className="h-7 rounded-[4px] px-3.5 text-[12px] text-[#4e535a] transition-colors hover:text-[#1f2329]">发起邀约</button>
           </div>
           <div className="text-[13px] text-[#2b2f36]">
-            <span className="font-medium">{period} · 邀约到店</span>
+            <span className="font-medium">{period} · 到访安排</span>
             <span className="ml-2 text-[12px] text-[#8f959e]">共 {pagination.totalItems} 天</span>
           </div>
         </div>
@@ -83,7 +83,7 @@ export function InviteArrivalDateList({ query, period, busy, exportDisabled, onE
                 <span className="shrink-0 text-[11px] tabular-nums text-[#8f959e]">共 {people} 人</span>
               </header>
               <div className="overflow-x-auto">
-                <div className="min-w-[860px]" role="table" aria-label={`${group.date}的邀约到店`}>
+                <div className="min-w-[860px]" role="table" aria-label={`${group.date}的到访安排`}>
                   <div className="grid grid-cols-[72px_minmax(88px,0.7fr)_88px_minmax(0,1.2fr)_minmax(0,1fr)_minmax(96px,1fr)_64px] gap-2 border-b border-[#f0f0f0] px-3 py-2 text-[11px] text-[#8f959e]" role="row">
                     <span role="columnheader">时间</span>
                     <span role="columnheader">昵称</span>

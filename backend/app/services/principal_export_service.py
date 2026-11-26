@@ -13,7 +13,7 @@ def export_group(query) -> str:
         return query.export_group
     if query.export_view == "traffic":
         return "traffic"
-    if query.export_view in {"invite_arrivals", "invite_initiated"}:
+    if query.export_view in {"invite_arrivals", "invite_initiated", "invite_records"}:
         return "invite"
     if query.tab == "orders" and query.include_overview:
         return "deals"
@@ -24,12 +24,16 @@ def export_filename(result: dict, query) -> str:
     titles = {"traffic": "引流人数", "invite": "邀约到店", "participation": "活动参与",
               "courses": "课程数据", "deals": "成交量"}
     title = titles.get(export_group(query), "转化分析" if query.tab == "conversion" else "课程数据")
+    if query.export_view == "invite_records":
+        title = "发起邀约" if query.invite_view == "initiated" else "本期预约"
     if query.tab == "orders":
         title = "成交量"
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     period = result.get("breakdown", {}).get("record_period") or {}
     start = date.fromisoformat(period["from"]) if period.get("from") else query.date_from or date(2026, 1, 1)
     end = date.fromisoformat(period["to"]) if period.get("to") else min(query.date_to or today, today)
+    if query.export_view == "invite_records":
+        end = query.date_to or today
     if start == date.min:
         start = date(2026, 1, 1)
     def label(day):
@@ -61,14 +65,26 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
             options(label, filters.get(key))
     elif group == "invite":
         metrics = overview_metrics(breakdown, query.breakdown)
-        add("总数", "邀约到店", metrics["invite_total"], "次")
+        if query.export_view == "invite_records" and query.invite_view == "arrive":
+            booking = metrics["booking"]
+            add("总数", "本期预约人数", booking["people"], "人")
+            add("总数", "本期预约次数", booking["times"], "次")
+            add("总数", "取消人数", booking["cancel_people"], "人")
+            add("总数", "取消次数", booking["cancel_times"], "次")
+        elif query.export_view == "invite_records":
+            add("总数", "发起邀约数", metrics["initiated_times"], "次")
+            add("总数", "发起邀约人数", metrics["initiated_people"], "人")
+            add("总数", "取消人数", metrics["initiated_cancel_people"], "人")
+            add("总数", "取消次数", metrics["initiated_cancel_times"], "次")
+        else:
+            add("总数", "发起邀约数", metrics["initiated_times"], "次")
+            add("总数", "本期总预约", metrics["invite"]["arrive_count"]["people"], "人")
         for key, label in (("cancel_count", "取消"), ("no_show_count", "未到店"), ("arrive_count", "已到店")):
             add("到店状态", label, metrics["invite"][key]["times"], "次")
-        add("总数", "发起邀约", metrics["initiated_times"], "次")
         for item in breakdown.get("invite_inviters") or []:
             add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
         for item in breakdown.get("invite_traffic", breakdown.get("traffic", [])):
-            add("引流人 · 邀约到店", item["label"], item.get("invite_count"), "次")
+            add("引流人 · 预约到访", item["label"], item.get("invite_count"), "次")
     elif group == "deals":
         add("总数", "成交量", summary.get("交易笔数"), "笔")
         add("总数", "总成交人数", summary.get("成交人数"), "人")

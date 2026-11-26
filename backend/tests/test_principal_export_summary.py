@@ -76,8 +76,8 @@ def export_data(monkeypatch):
                             ("会员身份", "年卡", "5 人"), ("升单情况", "已升单", "2 人"),
                             ("流量来源", "自然到店", "3 人"),
                             ("客户标签", "标签甲", "2 人")]),
-    ("invite", "invite_arrivals", [("总数", "邀约到店", "3 次"), ("总数", "发起邀约", "4 次"),
-                                    ("邀约人 · 发起邀约", "接待甲", "4 次"), ("引流人 · 邀约到店", "老师甲", "3 次")]),
+    ("invite", "invite_arrivals", [("总数", "发起邀约数", "4 次"), ("总数", "本期总预约", "1 人"),
+                                    ("邀约人 · 发起邀约", "接待甲", "4 次"), ("引流人 · 预约到访", "老师甲", "3 次")]),
     ("invite", "invite_initiated", [("到店状态", "取消", "1 次"), ("到店状态", "未到店", "1 次"),
                                      ("到店状态", "已到店", "1 次")]),
     ("courses", "", [("总数", "课程数", "6 场"), ("总数", "课时数", "12 课时"),
@@ -101,7 +101,7 @@ def test_export_has_all_dropdown_counts_above_details(client, export_data, group
     assert [cell.value for cell in sheet[1]][:3] == ["统计分类", "统计项目", "数量"]
     rows = list(sheet.values)
     details_index = next(index for index, row in enumerate(rows)
-                         if row[0] in {"课程日期", "到店日期", "昵称", "发起邀约"} or row[:2] == ("参与者", "日期"))
+                         if row[0] in {"课程日期", "预计到店日期", "昵称", "发起邀约"} or row[:2] == ("参与者", "日期"))
     for category, label, value in expected:
         if category == "总数":
             assert (category, label, value) in [row[:3] for row in rows[:details_index]]
@@ -120,6 +120,30 @@ def test_export_has_all_dropdown_counts_above_details(client, export_data, group
     assert sheet.cell(details_index + 2, 1).alignment.wrap_text is True
     assert calls[0].include_overview is True
     assert calls[0].tab == ("orders" if group == "deals" else "overview")
+
+
+@pytest.mark.parametrize("mode,total", [("customer", 1), ("date", 2)])
+def test_booking_export_uses_selected_row_granularity(client, export_data, mode, total):
+    result, _ = export_data
+    customer = result["breakdown"]["invite_traffic"][0]["customers"][0]
+    customer.update(cancel_count=1, arrive_count=1, no_show_count=0, invite_visits=[
+        {"id": "v1", "arrive_date": "2026-10-01", "status": "arrived"},
+        {"id": "v2", "arrive_date": "2026-10-02", "status": "cancelled"},
+    ])
+    response = client.post("/api/principal/export", json={
+        "export_view": "invite_records", "invite_view": "arrive", "arrival_view": mode,
+        "date_to": "2026-10-31", "export_columns": ["name", "invite_count", "cancel_count"],
+    })
+    assert response.status_code == 200, response.text
+    assert "本期预约_2026年10月1日至2026年10月31日.xlsx" in unquote(response.headers["content-disposition"])
+    rows = list(load_workbook(BytesIO(response.content)).active.values)
+    assert ("总数", "本期预约人数", "1 人") in rows
+    assert ("总数", "本期预约次数", "2 次") in rows
+    assert ("总数", "取消人数", "1 人") in rows
+    index = rows.index(("昵称", "本期预约次数", "取消次数"))
+    assert len(rows[index + 1:]) == total
+    if mode == "customer":
+        assert rows[-1] == ("客户甲", 2, 1)
 
 
 def test_export_summary_uses_only_authorized_result_and_sanitizes_option_names(client, export_data):

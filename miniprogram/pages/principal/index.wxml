@@ -156,10 +156,10 @@
   <view wx:if="{{error}}" class="error" bindtap="retryLoad">{{error}} · 点击重试</view>
   <view wx:if="{{metadata && !metadata.organizations.length}}" class="muted empty">暂无可查看组织，请检查账号归属人和组织成员配置。同名归属人需先消除歧义。</view>
 
-  <!-- 经营概况：五张卡与 PC 使用相同口径 -->
+  <!-- 经营概况：指标卡与 PC 使用相同口径 -->
   <block wx:if="{{query.tab === 'overview' && cards.length}}">
     <view class="cards">
-      <view wx:for="{{cards}}" wx:key="key" class="card {{overviewGroup === item.key ? 'active' : ''}}" data-key="{{item.key}}" bindtap="onOverviewCard">
+      <view wx:for="{{cards}}" wx:key="key" class="card {{(overviewGroup === 'invite' ? item.key === (inviteView === 'initiated' ? 'initiated' : 'invite') : overviewGroup === item.key) ? 'active' : ''}}" data-key="{{item.key}}" bindtap="onOverviewCard">
         <view class="card-title-line">
           <text class="card-title">{{item.title}}</text>
           <text class="card-help" wx:if="{{item.help}}" data-key="{{item.key}}" catchtap="toggleCardHelp">?</text>
@@ -197,7 +197,7 @@
           </view>
         </view>
         <view class="overview-summary" wx:if="{{panelMetrics.length}}">
-          <view wx:for="{{panelMetrics}}" wx:for-item="metricItem" wx:for-index="metricIndex" wx:key="label" class="overview-summary-line {{metricIndex === 0 ? 'total' : ''}} {{overviewGroup === 'invite' && metricIndex === 4 ? 'minor' : ''}} {{metricItem.action ? 'tappable' : ''}} {{metricItem.active ? 'active' : ''}}" data-action="{{metricItem.action}}" bindtap="onMetricTap">
+          <view wx:for="{{panelMetrics}}" wx:for-item="metricItem" wx:for-index="metricIndex" wx:key="label" class="overview-summary-line {{metricIndex === 0 ? 'total' : ''}} {{metricItem.action ? 'tappable' : ''}} {{metricItem.active ? 'active' : ''}}" data-action="{{metricItem.action}}" bindtap="onMetricTap">
             <text class="overview-summary-label">{{metricItem.label}}</text>
             <text class="overview-summary-value {{overviewGroup === 'courses' ? '' : (metricItem.sub ? '' : 'solo')}}">{{metricItem.value}}</text>
             <text class="overview-summary-sub" wx:if="{{metricItem.sub}}">{{metricItem.sub}}</text>
@@ -299,7 +299,7 @@
     <block wx:if="{{query.tab === 'overview' && overviewGroup === 'invite'}}">
       <view class="invite-toolbar" catchtap="noop">
         <view class="invite-toolbar-tabs">
-          <view class="invite-toolbar-tab {{inviteView === 'arrive' ? 'active' : ''}}" data-view="arrive" bindtap="onInviteView"><text>邀约到店</text><text class="invite-tab-count" wx:if="{{inviteView === 'arrive' && !loading}}">{{total}}</text></view>
+          <view class="invite-toolbar-tab {{inviteView === 'arrive' ? 'active' : ''}}" data-view="arrive" bindtap="onInviteView"><text>到访安排</text><text class="invite-tab-count" wx:if="{{inviteView === 'arrive' && !loading}}">{{total}}</text></view>
           <view class="invite-toolbar-tab {{inviteView === 'initiated' ? 'active' : ''}}" data-view="initiated" bindtap="onInviteView"><text>发起邀约</text><text class="invite-tab-count" wx:if="{{inviteView === 'initiated' && !loading}}">{{total}}</text></view>
         </view>
         <view class="invite-toolbar-actions">

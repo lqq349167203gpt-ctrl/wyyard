@@ -135,6 +135,12 @@ def valid_day(value) -> str:
         return ""
 
 
+def _visit_creation_day(value) -> str:
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return valid_day(value)
+
+
 def _activity_owner_ids(kind, activity) -> set[str]:
     """案主按活动身份去重，深度情绪释放的多个部位不重复计次。"""
     if kind not in {"gcs", "ers", "eks"}:
@@ -150,8 +156,10 @@ def _activity_owner_ids(kind, activity) -> set[str]:
     return owner_ids
 
 
-def _member_participation_breakdown(member_ids: set[str], start: str, end: str, customers=None, picks=None) -> dict:
-    """指定客户跨组织参与统计，日期只约束活动发生时间，不约束客户引流时间。"""
+def _member_participation_breakdown(
+    member_ids: set[str], start: str, end: str, customers=None, picks=None, *, organization_courses=None,
+) -> dict:
+    """组织使用已筛选课程，个人使用其引流客户的跨组织参与记录。"""
     from app.api.statistics import (
         COURSE_ACTIVITY_TYPES,
         _course_activity_name,
@@ -175,7 +183,7 @@ def _member_participation_breakdown(member_ids: set[str], start: str, end: str, 
                         for tid in sorted(teacher_ids) if tid in teacher_directory
                         and (teacher_directory[tid].nickname or teacher_directory[tid].name))
 
-    def salon_course_key(activity, label):
+    def salon_course_key(activity):
         nonlocal course_context
         if course_context is None:
             orgs = organization_service.list_organizations()
@@ -197,13 +205,33 @@ def _member_participation_breakdown(member_ids: set[str], start: str, end: str, 
         type_name = (getattr(activity, "course_type", "") or "").strip() or "未分类"
         return _course_key({"name": type_name, "organization": organization})
 
-    from app.services import course_attendance_service
-
-    confirmations = course_attendance_service.snapshot()
     # 每种活动、具体课程、每位成员分别累计次数，人数由成员 ID 去重。
     counts = defaultdict(lambda: [0, 0])
     member_records = defaultdict(list)
-    if member_ids:
+
+    def record_activity(detail, owners, participants):
+        for role_index, (role, ids) in enumerate((("案主", owners), ("参与者", participants))):
+            for member_id in ids:
+                counts[(detail["activity_type"], member_id, detail["course_key"])][role_index] += 1
+                member_records[member_id].append({**detail, "role": role})
+
+    if organization_courses is not None:
+        # 课程数据已按组织、发生日期和实际到场筛选，直接使用同一批参与名单。
+        for course in organization_courses:
+            owners = course["service_owner_ids"]
+            participants = course["participant_ids"]
+            if not owners and not participants:
+                continue
+            kind = course["activity_type"]
+            subtype = ((course.get("course_subtype") or "").strip() or "未分类") if kind == "class" else ""
+            detail = {"date": course["date"], "name": course["name"], "type": course["type"],
+                      "subtype": subtype, "activity_type": kind, "teachers": course["teachers"],
+                      "course_key": _breakdown_course_key(course) if kind == "class" else ""}
+            record_activity(detail, owners, participants)
+    elif member_ids:
+        from app.services import course_attendance_service
+
+        confirmations = course_attendance_service.snapshot()
         arrived_by_day = visit_service.get_arrived_customer_ids_by_date()
         for kind, label, loader in COURSE_ACTIVITY_TYPES:
             for activity in loader():
@@ -218,20 +246,15 @@ def _member_participation_breakdown(member_ids: set[str], start: str, end: str, 
                 owner_ids = _activity_owner_ids(kind, activity)
                 owners = owner_ids & arrived_members
                 participants = (_course_participant_ids(kind, activity) - owner_ids) & arrived_members
-                course_key = salon_course_key(activity, label) if kind == "class" and participants else ""
                 if not owners and not participants:
                     continue
                 # 沙龙二级类型是课程类型（读书会、呼吸禅茶），不是某一场的活动名称。
                 subtype = ((getattr(activity, "course_type", "") or "").strip() or "未分类") if kind == "class" else ""
                 detail = {"date": day, "name": _course_activity_name(kind, label, activity), "type": label,
-                          "subtype": subtype, "activity_type": kind, "course_key": course_key,
+                          "subtype": subtype, "activity_type": kind,
+                          "course_key": salon_course_key(activity) if kind == "class" else "",
                           "teachers": activity_teachers(activity)}
-                for member_id in owners:
-                    counts[(kind, member_id, course_key)][0] += 1
-                    member_records[member_id].append({**detail, "role": "案主"})
-                for member_id in participants:
-                    counts[(kind, member_id, course_key)][1] += 1
-                    member_records[member_id].append({**detail, "role": "参与者"})
+                record_activity(detail, owners, participants)
     rows = [(kind, member_id, owners, participants, course_key)
             for (kind, member_id, course_key), (owners, participants) in counts.items()]
     selected_types = {pick.partition(":")[2] for pick in picks or [] if pick.startswith("participation_type:")}
@@ -326,6 +349,31 @@ def _traffic_visit_stats(visits, start: str, end: str) -> tuple[dict[str, dict[s
     return stats, first_arrival, arrival_details
 
 
+def _referral_visit_stats(visits, start: str, period_end: date) -> dict[str, dict[str, int]]:
+    """按客户统计新引流人邀约漏斗：不设结束日期上限，约到下月未到场的也计入邀约。"""
+    next_year = period_end.year + (period_end.month == 12)
+    next_month = f"{next_year:04d}-{period_end.month % 12 + 1:02d}"
+    stats: dict[str, dict[str, int]] = {}
+    for visit in visits:
+        day = valid_day(getattr(visit, "visit_date", ""))
+        if not day or day < start:
+            continue
+        bucket = stats.setdefault(
+            visit.customer_id,
+            {"invited": 0, "effective_invited": 0, "arrived": 0, "cancelled": 0, "next_month": 0},
+        )
+        bucket["invited"] += 1
+        if getattr(visit, "cancelled", False):
+            bucket["cancelled"] += 1
+            continue
+        bucket["effective_invited"] += 1
+        if day[:7] == next_month:
+            bucket["next_month"] += 1
+        if getattr(visit, "arrived", False):
+            bucket["arrived"] += 1
+    return stats
+
+
 def _ordered_activity_names(slots: list[tuple[str, str]]) -> list[str]:
     """同一天的活动按开始时间从早到晚；没有时间的排在后面。同名只保留最早的一场。"""
     names = []
@@ -340,7 +388,8 @@ def _apply_visible_visit_needs(request, arrivals_by_customer: dict[str, list[dic
     records = [record for rows in arrivals_by_customer.values() for record in rows]
     if not records:
         return
-    if not customer_access_service.can_view_note(get_request_roles(request), "visit_need"):
+    roles = get_request_roles(request)
+    if not customer_access_service.can_view_note(roles, "visit_need"):
         for record in records:
             record["needs"] = ""
         return
@@ -357,13 +406,15 @@ def _apply_visible_visit_needs(request, arrivals_by_customer: dict[str, list[dic
         text = visit_note_service.display_content(note).strip()
         if text:
             lines.setdefault(note.visit_id, []).append(text)
+    can_view_detail = customer_access_service.can_view_detail_tab(roles, "visit_need_detail")
     for record in records:
         noted = "\n".join(lines.get(record.get("id") or "", []))
-        if noted or not customer_access_service.can_view_detail_tab(get_request_roles(request), "visit_need_detail"):
+        if noted or not can_view_detail:
             record["needs"] = noted
 
 
-def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] | None = None):
+def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] | None = None, course_teacher_id: str = "",
+                 include_teacher_roster: bool = False, course_period: tuple[str, str] | None = None):
     from app.api.statistics import (
         COURSE_ACTIVITY_TYPES,
         _course_activity_hours,
@@ -375,7 +426,8 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
     )
 
     organizations, customers, permissions = scope(request)
-    course_customers = set(customers) if course_customer_ids is None else set(customers) & course_customer_ids
+    all_customer_ids = set(customers)
+    scoped_course_customers = all_customer_ids if course_customer_ids is None else all_customer_ids & course_customer_ids
     org_names = {o.id: o.name for o in organizations}
     all_orgs = organization_service.list_organizations()
     member_orgs = defaultdict(set)
@@ -409,6 +461,8 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
             org_id = next(iter(candidates))
             if org_id not in org_names:
                 continue
+            course_customers = (all_customer_ids if include_teacher_roster and course_teacher_id in teachers
+                                else scoped_course_customers)
             participants = _course_participant_ids(kind, activity)
             owner_ids = _activity_owner_ids(kind, activity)
             # 案主单独统计，不重复计入参与者。
@@ -420,7 +474,7 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
             participants = roster_ids & attended_ids
             name = _course_activity_name(kind, label, activity)
             key = f"{kind}:{activity.id}"
-            if not metadata_only:
+            if not metadata_only and (course_period is None or course_period[0] <= day <= course_period[1]):
                 details = _course_owner_details(kind, activity, customers, course_customers)
                 if course_customer_ids is not None and kind == "eks":
                     parts = 0
@@ -433,7 +487,8 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
                     details["body_part_count"] = parts
                 service_participant_ids = sorted(participants)
                 service_owner_ids = sorted(set(owner_ids) & course_customers & attended_ids)
-                if course_customer_ids is not None and not service_participant_ids and not service_owner_ids:
+                if (course_customer_ids is not None and not service_participant_ids and not service_owner_ids
+                        and course_teacher_id not in teachers):
                     continue
                 coarse_people = [{"id": cid, "name": customer_name(cid)}
                                  for cid in sorted(coarse_customers.get((kind, activity.id), set()) & course_customers)]
@@ -957,8 +1012,16 @@ def _teacher_follow_up_totals(rows):
 
 def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_feedback=False):
     personal_scope = query.scope_type == "person"
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    start = query.date_from.isoformat() if query.date_from else "0001-01-01"
+    end = min(query.date_to or today, today).isoformat()
+    invite_end = (query.date_to or today).isoformat()
+    traffic_page = query.mobile_group == "traffic"
+    # 首屏保留完整历史到场事件供首次到场及转化计算，只为所选期间生成课程明细对象。
+    course_options = {"course_period": (start, end)} if traffic_page else {}
     personal_customers = {}
     personal_name = ""
+    personal_invited_visits = []
     if personal_scope:
         organizations, directory, permissions = scope(request)
         require_statistics_view(permissions, "person")
@@ -967,15 +1030,23 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         if query.referrer_id and option is None:
             raise HTTPException(403, "无权查看该个人的经营数据，或该个人暂无引流客户")
         personal_name = option["name"] if option else ""
-        today_text = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        if personal_name:
+            personal_invited_visits = [visit for visit in visit_service.list_basic_visits(set(directory))
+                                       if (getattr(visit, "referrer_handler", "") or "").strip() == personal_name]
+        today_text = today.isoformat()
         personal_customers = {cid: customer for cid, customer in directory.items()
                               if personal_name and personal_name in customer_referrers(customer)
                               and (not valid_day(getattr(customer, "referral_date", ""))
                                    or valid_day(getattr(customer, "referral_date", "")) <= today_text)}
-        organizations, permissions, events, courses = collect_data(request, course_customer_ids=set(personal_customers))
+        organizations, permissions, events, courses = collect_data(
+            request, course_customer_ids=set(personal_customers), course_teacher_id=query.referrer_id,
+            include_teacher_roster=(not query.participant_history_organization_id
+                                    and position_edit_permission_service.principal_views(permissions)["organization"]),
+            **course_options,
+        )
         events = [event for event in events if event.get("customer_id") in personal_customers]
     else:
-        organizations, permissions, events, courses = collect_data(request)
+        organizations, permissions, events, courses = collect_data(request, **course_options)
         require_statistics_view(permissions, "organization")
     chosen = selected_orgs(organizations, query.organization_id)
     access = permissions["customer_access"]["transaction_access"]
@@ -983,10 +1054,6 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         customer_access_service.require_transaction_access(request, detail=True)
     if query.course_view == "teacher_follow_up" and not customer_access_service.can_view_any_note(get_request_roles(request)):
         raise HTTPException(403, "没有查看跟进点的权限")
-    start = query.date_from.isoformat() if query.date_from else "0001-01-01"
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    end = min(query.date_to or today, today).isoformat()
-    invite_end = (query.date_to or today).isoformat()
     if query.participant_history_organization_id:
         # 只查点击的用户与课程所属组织，累计口径不受下方列表的成交/拆分筛选影响。
         history_org = query.participant_history_organization_id
@@ -1077,6 +1144,8 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                      and query.product in {"", "coarse"}]
     ranged_all = [*ranged_orders, *ranged_usages]
     selected_courses = [c for c in courses if c["organization_id"] in chosen and start <= c["date"] <= end]
+    if personal_scope:
+        selected_courses = [c for c in selected_courses if query.referrer_id in (c.get("teacher_ids") or ())]
     if query.activity_type:
         selected_courses = [c for c in selected_courses if c.get("activity_type") == query.activity_type]
     if query.course_subtype:
@@ -1141,19 +1210,14 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         _, customers, _ = scope(request)
         if personal_scope:
             customers = personal_customers
-        # 活动参与与“本期引流效果”分开：组织内引流人的全部历史客户都可计入，
-        # 仅按活动发生日期筛选；组织成员本人不会因为成员身份自动计入。
-        if personal_scope:
-            participation_ids = set(customers)
-        else:
-            participation_referrers = set().union(*(
-                org_referrer_names(org, customers) for org in organizations if org.id in chosen
-            ))
-            participation_ids = {
-                customer.id for customer in customers.values()
-                if set(customer_referrers(customer)).intersection(participation_referrers)
-            }
-        participation = _member_participation_breakdown(participation_ids, start, end, customers, query.breakdown)
+        invited_arrivals = {
+            visit.customer_id for visit in personal_invited_visits
+            if visit.arrived and not visit.cancelled and start <= valid_day(visit.visit_date) <= end
+        }
+        participation = _member_participation_breakdown(
+            invited_arrivals, start, end, directory if personal_scope else customers, query.breakdown,
+            organization_courses=None if personal_scope else selected_courses,
+        )
         breakdown["participation"] = participation
         participation_totals = participation["overall"]
         summary.update({"活动参与次数": participation_totals["count"], "活动案主次数": participation_totals["owner_count"],
@@ -1360,6 +1424,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         referred_ids = {entry["id"] for entry in traffic_entries if entry.get("id")}
         basic_visits = visit_service.list_basic_visits(referred_ids)
         visit_stats, first_arrival, arrival_details = _traffic_visit_stats(basic_visits, start, invite_end)
+        referral_visit_stats = _referral_visit_stats(basic_visits, start, query.date_to or today)
         # 参与活动：该客户在统计区间内到场参与的课程/活动场次
         activity_keys = defaultdict(list)
         for event in events:
@@ -1374,60 +1439,70 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             deal_day = event.get("date") or event.get("deal_date") or ""
             purchase_counts[(event["customer_id"], deal_day)] += 1
             deal_label = (event.get("label") or "").strip()
-            if deal_label:
+            if deal_label and not traffic_page:
                 same_day_deal_labels[(event["customer_id"], deal_day)].append(deal_label)
-        # 当日参加活动：到场的案主和参与者都算，同一天按开始时间从早到晚，最早的排在最左。
-        same_day_activity_times: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-        for course in courses:
-            day = course.get("date") or ""
-            activity_name = (course.get("name") or "").strip()
-            if not day or not activity_name or not start <= day <= end:
-                continue
-            start_time = (course.get("start_time") or "").strip()
-            attended = set(course.get("participant_ids") or []) | set(course.get("service_owner_ids") or [])
-            for customer_id in attended:
-                slot = same_day_activity_times[(customer_id, day)]
-                if (start_time, activity_name) not in slot:
-                    slot.append((start_time, activity_name))
-        same_day_activities = {key: _ordered_activity_names(slots) for key, slots in same_day_activity_times.items()}
-        invite_visits_by_customer: dict[str, list[dict]] = defaultdict(list)
-        for visit in basic_visits:
-            day = valid_day(getattr(visit, "visit_date", ""))
-            if not day or not start <= day <= invite_end:
-                continue
-            if getattr(visit, "cancelled", False):
-                status, status_label = "cancelled", "已取消"
-            elif getattr(visit, "arrived", False):
-                status, status_label = "arrived", "已到店"
-            else:
-                status, status_label = "no_show", "未到店"
-            invite_visits_by_customer[visit.customer_id].append({
-                "id": getattr(visit, "id", ""),
-                "arrive_date": day,
-                "arrive_time": (getattr(visit, "arrival_time", "") or getattr(visit, "visit_time", "") or "").strip(),
-                "needs": (getattr(visit, "needs", "") or "").strip(),
-                "arrive_inviter": (getattr(visit, "referrer_handler", "") or "").strip(),
-                "same_day_activities": "、".join(same_day_activities.get((visit.customer_id, day), [])),
-                "same_day_deals": purchase_counts.get((visit.customer_id, day), 0),
-                "same_day_deal_text": "、".join(same_day_deal_labels.get((visit.customer_id, day), [])),
-                "status": status,
-                "status_label": status_label,
-            })
-        _apply_visible_visit_needs(request, invite_visits_by_customer)
-        arrivals_by_customer = {
-            customer_id: [{key: value for key, value in record.items() if key not in ("status", "status_label", "same_day_activities", "same_day_deal_text")}
-                          for record in records if record["status"] == "arrived"]
-            for customer_id, records in invite_visits_by_customer.items()
-        }
+        # 引流客户只需要计数和活动 ID，逐次邀约、来访备注留给到店明细。
+        if not traffic_page:
+            # 当日参加活动：到场的案主和参与者都算，同一天按开始时间从早到晚，最早的排在最左。
+            same_day_activity_times: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+            for course in courses:
+                day = course.get("date") or ""
+                activity_name = (course.get("name") or "").strip()
+                if not day or not activity_name or not start <= day <= end:
+                    continue
+                start_time = (course.get("start_time") or "").strip()
+                attended = set(course.get("participant_ids") or []) | set(course.get("service_owner_ids") or [])
+                for customer_id in attended:
+                    slot = same_day_activity_times[(customer_id, day)]
+                    if (start_time, activity_name) not in slot:
+                        slot.append((start_time, activity_name))
+            same_day_activities = {key: _ordered_activity_names(slots) for key, slots in same_day_activity_times.items()}
+            invite_visits_by_customer: dict[str, list[dict]] = defaultdict(list)
+            for visit in basic_visits:
+                day = valid_day(getattr(visit, "visit_date", ""))
+                if not day or not start <= day <= invite_end:
+                    continue
+                if getattr(visit, "cancelled", False):
+                    status, status_label = "cancelled", "已取消"
+                elif getattr(visit, "arrived", False):
+                    status, status_label = "arrived", "已到店"
+                else:
+                    status, status_label = "no_show", "未到店"
+                invite_visits_by_customer[visit.customer_id].append({
+                    "id": getattr(visit, "id", ""),
+                    "date": valid_day(getattr(visit, "created_at", "")),
+                    "age_date": _visit_creation_day(getattr(visit, "created_at", "")),
+                    "arrive_date": day,
+                    "arrive_time": (getattr(visit, "arrival_time", "") or getattr(visit, "visit_time", "") or "").strip(),
+                    "needs": (getattr(visit, "needs", "") or "").strip(),
+                    "arrive_inviter": (getattr(visit, "referrer_handler", "") or "").strip(),
+                    "same_day_activities": "、".join(same_day_activities.get((visit.customer_id, day), [])),
+                    "same_day_deals": purchase_counts.get((visit.customer_id, day), 0),
+                    "same_day_deal_text": "、".join(same_day_deal_labels.get((visit.customer_id, day), [])),
+                    "status": status,
+                    "status_label": status_label,
+                })
+            _apply_visible_visit_needs(request, invite_visits_by_customer)
+            arrivals_by_customer = {
+                customer_id: [{key: value for key, value in record.items() if key not in ("status", "status_label", "same_day_activities", "same_day_deal_text")}
+                              for record in records if record["status"] == "arrived"]
+                for customer_id, records in invite_visits_by_customer.items()
+            }
         today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
         for entry in traffic_entries:
             customer_id = entry.get("id", "")
             bucket = visit_stats.get(customer_id, {})
+            referral_bucket = referral_visit_stats.get(customer_id, {})
             entry["initiated_count"] = bucket.get("initiated", 0)
             entry["invite_count"] = bucket.get("invite", 0)
             entry["cancel_count"] = bucket.get("cancel", 0)
             entry["no_show_count"] = bucket.get("no_show", 0)
             entry["arrive_count"] = bucket.get("arrive", 0)
+            entry["referral_invited_count"] = referral_bucket.get("invited", 0)
+            entry["referral_effective_invited_count"] = referral_bucket.get("effective_invited", 0)
+            entry["referral_arrived_count"] = referral_bucket.get("arrived", 0)
+            entry["referral_cancelled_count"] = referral_bucket.get("cancelled", 0)
+            entry["referral_next_month_count"] = referral_bucket.get("next_month", 0)
             entry["activity_keys"] = activity_keys.get(customer_id, [])
             entry["activity_count"] = len(entry["activity_keys"])
             arrive_count = bucket.get("arrive", 0)
@@ -1442,17 +1517,23 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             entry["needs"] = arrival.get("needs", "")
             entry["arrive_inviter"] = arrival.get("inviter", "")
             entry["same_day_deals"] = purchase_counts.get((customer_id, entry["arrive_date"]), 0) if entry["arrive_date"] else 0
-            entry["arrival_records"] = arrivals_by_customer.get(customer_id, [])
-            entry["invite_visits"] = invite_visits_by_customer.get(customer_id, [])
+            if not traffic_page:
+                entry["arrival_records"] = arrivals_by_customer.get(customer_id, [])
+                entry["invite_visits"] = invite_visits_by_customer.get(customer_id, [])
 
         # 邀约人维度：先把参与过邀约的人员挂到客户上，供各筛选项联动。
         entry_inviters: dict[str, set[str]] = defaultdict(set)
+        booking_inviters = Counter()
         for visit in basic_visits:
             day = valid_day(getattr(visit, "visit_date", ""))
-            if not day or day < start or day > end:
+            if not day or day < start or day > invite_end:
                 continue
             inviter = (getattr(visit, "referrer_handler", "") or "").strip() or "未配置"
             entry_inviters[visit.customer_id].add(inviter)
+            booking_inviters[inviter] += 1
+        breakdown["booking_inviters"] = [
+            {"key": name, "label": name, "count": count} for name, count in booking_inviters.most_common()
+        ]
         for entry in traffic_entries:
             entry["inviters"] = sorted(entry_inviters.get(entry.get("id", ""), []))
 
@@ -1500,17 +1581,35 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                             counter[value] += 1
             return [{"key": name, "label": name, "count": count} for name, count in counter.most_common()]
 
-        # 发起邀约列表：按邀约人汇总，同时保留每一笔日期、客户和状态。
-        # 这里应用除“邀约人”以外的当前筛选，邀约人自身的勾选在前端只控制展示哪一组。
+        # 个人发起邀约按邀约人查全量可见记录；本期预约仍只查个人引流客户。
         entry_by_id = {entry.get("id", ""): entry for entry in traffic_entries if entry.get("id")}
+        initiated_visits = personal_invited_visits if personal_scope else basic_visits
         inviter_records: dict[str, list[dict]] = defaultdict(list)
-        for visit in basic_visits:
+        for visit in initiated_visits:
             # “发起邀约”看的是这条邀约何时被创建，而不是客户预计哪天到访。
             day = valid_day(getattr(visit, "created_at", ""))
-            entry = entry_by_id.get(getattr(visit, "customer_id", ""))
-            if not day or day < start or day > end or not entry or not matched(entry, "inviter"):
-                continue
             inviter = (getattr(visit, "referrer_handler", "") or "").strip() or "未配置"
+            if not day or day < start or day > end or (personal_scope and inviter != personal_name):
+                continue
+            customer_id = getattr(visit, "customer_id", "")
+            entry = entry_by_id.get(customer_id)
+            if entry is None and personal_scope:
+                customer = directory.get(customer_id)
+                if customer is not None:
+                    entry = {
+                        "name": customer.nickname or customer.name or "未命名",
+                        "referrer": "、".join(customer_referrers(customer)),
+                        "referrer_handler": getattr(customer, "referrer_handler", "") or "",
+                        "identity": getattr(customer, "member_type", "") or "未配置",
+                        "card_status": getattr(customer, "card_status", ""),
+                        "card_status_tone": getattr(customer, "card_status_tone", "neutral"),
+                        "follow_up_status": getattr(customer, "follow_up_status", "") or "未配置",
+                        "traffic_source": getattr(customer, "traffic_source", "") or "未配置",
+                        "tags": [tag["name"] for tag in visible_tags.get(customer_id, []) if tag.get("name")],
+                        **_profile_field_values(customer, allowed_profile_fields),
+                    }
+            if not entry or not matched(entry, "inviter"):
+                continue
             if getattr(visit, "cancelled", False):
                 status, status_label = "cancelled", "已取消"
             elif getattr(visit, "arrived", False):
@@ -1520,8 +1619,10 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             inviter_records[inviter].append({
                 "id": getattr(visit, "id", ""),
                 "date": day,
+                "age_date": _visit_creation_day(getattr(visit, "created_at", "")),
                 "visit_date": valid_day(getattr(visit, "visit_date", "")),
-                "customer_id": getattr(visit, "customer_id", ""),
+                "arrive_time": (getattr(visit, "visit_time", "") or "").strip(),
+                "customer_id": customer_id,
                 "customer": entry.get("name", "") or "未命名客户",
                 "name": entry.get("name", "") or "未命名客户",
                 "identity": entry.get("identity", "") or "未配置", "card_status": entry.get("card_status", ""), "card_status_tone": entry.get("card_status_tone", "neutral"),
@@ -1755,9 +1856,10 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                or customer_access_service.can_view_note((), key, permissions=permissions.get("customer_access", {}))]
     participation_notice = ""
     if "活动参与次数" in summary:
-        participation_notice = ("活动参与按所选个人的全部引流客户统计。" if personal_scope
-                                else "活动参与按所选组织所属引流人的全部客户统计。")
-        participation_notice += "仅按活动日期筛选，不限制引流日期，包含跨组织活动。"
+        participation_notice = ("活动参与按所选本人邀约且在所选期间实际到店的客户统计；课程数据按本人授课场次统计。"
+                                if personal_scope else "活动参与统计所选组织活动中实际到场的案主和参与者，不限制客户的引流人。")
+        if personal_scope:
+            participation_notice += "发起邀约按所选本人发起的记录统计，本期预约按所选个人引流客户的预约到访日期统计。"
     return {"summary": summary, "breakdown": breakdown, "list_summary": picked_summary, "columns": [{"key": k, "label": label} for k, label in columns],
             "items": safe_rows, "teacher_group_totals": teacher_group_totals,
             "total": total, "page": page, "page_size": query.page_size, "total_pages": max(1, (total + query.page_size - 1) // query.page_size),
