@@ -42,6 +42,41 @@ def test_mobile_invite_detail_and_filters_keep_full_totals():
     assert len(detail["mobile"]["detail_records"]) == 5
 
 
+def test_mobile_legacy_booking_counts_include_cancelled_customers_and_match_filtered_rows():
+    result = _result()
+    breakdown = result["breakdown"]
+    breakdown["invite_traffic"] = [{"label": "引流人", "customers": [
+        {"id": "c1", "inviters": ["甲", "乙"], "arrive_count": 1, "cancel_count": 1, "invite_count": 1,
+         "invite_visits": [{"id": "arrived", "arrive_date": "2026-10-01", "arrive_inviter": "甲", "status": "arrived"},
+                           {"id": "cancelled", "arrive_date": "2026-10-02", "arrive_inviter": "乙", "status": "cancelled"}]},
+        {"id": "c2", "inviters": ["乙"], "arrive_count": 0, "cancel_count": 1, "invite_count": 0,
+         "invite_visits": [{"id": "cancel-only", "arrive_date": "2026-10-03", "arrive_inviter": "乙", "status": "cancelled"}]},
+    ]}]
+    query = PrincipalQuery(mobile_group="invite_arrive", arrival_view="date")
+    unfiltered = mobile_result(result, query)
+    assert unfiltered["mobile"]["invite_total"] == unfiltered["total"] == 3
+    assert unfiltered["mobile"]["invite_people"] == 2
+    assert unfiltered["mobile"]["invite"]["arrive_count"] == {"people": 1, "times": 1}
+
+    filtered = mobile_result(result, query.model_copy(update={"breakdown": ["inviter:乙"]}))
+    assert filtered["mobile"]["invite_total"] == filtered["total"] == 2
+    assert filtered["mobile"]["invite_people"] == 2
+    assert filtered["mobile"]["invite"]["arrive_count"] == {"people": 0, "times": 0}
+    assert filtered["mobile"]["invite"]["cancel_count"] == {"people": 2, "times": 2}
+    assert {row["id"] for row in filtered["items"]} == {"cancelled", "cancel-only"}
+
+
+def test_mobile_legacy_initiated_list_and_details_use_same_referrer_scope_as_totals():
+    result = _result()
+    result["breakdown"]["invite_traffic"] = [{"label": "引流甲", "customers": [{"id": "c0"}, {"id": "c1"}]}]
+    response = mobile_result(result, PrincipalQuery(mobile_group="invite_initiated", mobile_detail_key="老师",
+                                                     breakdown=["traffic:引流甲"]))
+    metrics = response["mobile"]
+    assert metrics["initiated_times"] == metrics["initiated_people"] == metrics["detail_total"] == 2
+    assert response["items"][0]["initiated_count"] == 2
+    assert {row["customer_id"] for row in metrics["detail_records"]} == {"c0", "c1"}
+
+
 def test_mobile_invite_numeric_sort_uses_numbers_not_text():
     result = _result()
     customers = result["breakdown"]["traffic"][0]["customers"]
