@@ -84,6 +84,7 @@ class ConversionRule(StrictBaseModel):
 
 class PrincipalQuery(StrictBaseModel):
     scope_type: Literal["organization", "person"] = "organization"
+    person_view: Literal["referral", "handler", "inviter"] = "referral"
     referrer_id: str = Field(default="", max_length=64)
     organization_id: str = ""
     date_from: date | None = None
@@ -158,6 +159,8 @@ class PrincipalQuery(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_range(self):
+        if self.person_view != "referral" and self.scope_type != "person":
+            raise ValueError("个人视角仅适用于个人范围")
         if self.participant_history_organization_id and (self.tab != "courses" or self.course_view != "participant" or not self.customer_id or self.participant_layout != "rows"):
             raise ValueError("累计课程明细需要指定用户，并使用课程参与者明细视图")
         if self.scope_type == "person" and (self.organization_id or self.tab == "conversion"):

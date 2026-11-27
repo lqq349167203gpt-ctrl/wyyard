@@ -134,20 +134,29 @@ def conversion_log_snapshot(request: Request, data: PrincipalQuery, result: dict
 def metadata(request: Request, lite: bool = False):
     organizations, customers, permissions = principal_service.scope(request)
     scope_types = [key for key, allowed in principal_service.position_edit_permission_service.principal_views(permissions).items() if allowed]
+    visits = principal_service.visit_service.list_basic_visits(set(customers)) if "person" in scope_types else []
+    referral_aliases = principal_service.referral_nickname_aliases(customers) if "person" in scope_types else {}
+    scope_options = {
+        "organizations": [{"id": o.id, "name": o.name, "status": getattr(o, "status", "active")} for o in organizations],
+        "organization_referrer_settings": {
+            o.id: {"referrer_mode": getattr(o, "referrer_mode", "member"),
+                   "include_unassigned_referrers": getattr(o, "include_unassigned_referrers", True)} for o in organizations
+        },
+        "referrers": principal_service.permitted_referrers(request, organizations, customers, permissions, aliases=referral_aliases),
+        "handlers": principal_service.permitted_handlers(request, organizations, customers, permissions, visits=visits),
+        "people": principal_service.permitted_people(request, organizations, customers, permissions, visits=visits, aliases=referral_aliases),
+    }
     if lite or "organization" not in scope_types:
-        return {"organizations": [{"id": o.id, "name": o.name, "status": getattr(o, "status", "active")} for o in organizations],
-                "referrers": principal_service.permitted_referrers(request, organizations, customers, permissions),
+        return {**scope_options,
                 "scope_types": scope_types, "invite_records_supported": True,
                 "scope": permissions["principal_scope"], "products": [], "activity_types": [],
                 "transaction_access": permissions["customer_access"]["transaction_access"],
                 "can_view_follow_up": customer_access_service.can_view_any_note(permissions=permissions["customer_access"])}
     organizations, permissions, events, _ = principal_service.collect_data(request, metadata_only=True)
-    _, customers, _ = principal_service.scope(request)
     options = []
     for key, label, _, _field in principal_service.PRODUCTS:
         options.append({"key": key, "label": label, "subtypes": sorted({e["subtype"] for e in events if e["kind"] == "purchase" and e["product"] == key and e["subtype"]})})
-    return {"organizations": [{"id": o.id, "name": o.name, "status": getattr(o, "status", "active")} for o in organizations],
-            "referrers": principal_service.permitted_referrers(request, organizations, customers, permissions),
+    return {**scope_options,
             "scope_types": scope_types, "invite_records_supported": True,
             "scope": permissions["principal_scope"], "products": options,
             "transaction_access": permissions["customer_access"]["transaction_access"],
@@ -237,7 +246,8 @@ def export(data: PrincipalQuery, request: Request):
     result = principal_service.analyze(request, analysis_query, export=True)
     if data.export_view == "traffic":
         fields = [
-            ("name", "昵称"), ("referral_date", "引流日期"), ("referrer", "引流人"),
+            ("name", "昵称"), ("handoff_date", "交接日期") if data.person_view == "handler" else ("referral_date", "引流日期"),
+            ("referrer", "引流人"),
             ("referrer_handler", "承接人"), ("identity", "会员身份"),
             ("traffic_source", "流量来源"),
             ("tags", "客户标签"), ("deals", "交易笔数"), ("initiated_count", "发起邀约次"),
@@ -357,6 +367,8 @@ def export(data: PrincipalQuery, request: Request):
     # 阻止用户文本在 Excel 中成为公式。
     rows = [["'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@")) else value for value in row] for row in rows]
     label = "导出引流客户" if data.export_view == "traffic" else "导出邀约到店" if data.export_view == "invite_arrivals" else "导出发起邀约" if data.export_view == "invite_initiated" else "导出转化分析" if data.tab == "conversion" else "导出数据统计"
+    if data.export_view == "traffic" and data.person_view == "handler":
+        label = "导出承接客户"
     suffix = f"，规则：{data.rule.name}" if data.tab == "conversion" else f"，{data.tab}"
     audit(request, f"{label}：{result['total']}条{suffix}", "EXPORT")
     # Excel 工作表名不允许包含 “/”，用去掉斜杠的名称

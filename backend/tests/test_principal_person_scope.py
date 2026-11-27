@@ -1,5 +1,6 @@
 """个人经营范围：客户归属一致，各指标使用各自的日期口径。"""
 
+from collections import defaultdict
 from datetime import date
 from types import SimpleNamespace as NS
 
@@ -9,9 +10,11 @@ from pydantic import ValidationError
 
 from app.api import principal as api
 from app.api import statistics
+from app.models.operation_log import OperationLogCreate
 from app.models.principal import PrincipalQuery
-from app.services import course_service, course_type_service
+from app.services import course_service, course_type_service, operation_log_service
 from app.services import principal_service as service
+from app.services.principal_export_service import summary_rows
 from app.services.principal_mobile_service import compact_breakdown, overview_metrics
 from app.services.principal_response_service import detail_page
 from app.services.principal_service import collect_data as collect_course_data
@@ -59,6 +62,73 @@ def personal_data(monkeypatch):
 
 def query(**values):
     return PrincipalQuery(scope_type="person", referrer_id="a", date_from=date(2026, 1, 1), date_to=date(2026, 1, 31), **values)
+
+
+def test_referral_rename_joins_history_for_person_and_org_without_duplicate_clients(personal_data, monkeypatch, client):
+    request, people, _ = personal_data
+    stored_logs = {}
+    monkeypatch.setattr(operation_log_service, "_logs", {})
+    monkeypatch.setattr(operation_log_service, "_nickname_changes", defaultdict(set))
+    monkeypatch.setattr(operation_log_service, "_nickname_revision", 0)
+    monkeypatch.setattr(operation_log_service, "save_item", lambda filename, item_id, item: stored_logs.__setitem__(item_id, item))
+    monkeypatch.setattr(operation_log_service, "load_data", lambda filename: stored_logs)
+    old_name = people["a"].nickname
+    new_name = f"{old_name}新名"
+    people["a"].nickname = new_name
+    people["old"].referral_date = "2026-01-05"
+    people["new"].referrers = [old_name, new_name]
+    traffic_query = PrincipalQuery(organization_id="org", date_from=date(2026, 1, 1), date_to=date(2026, 1, 31),
+                                   compact_overview=True)
+    before = client.post("/api/principal/query", json=traffic_query.model_dump(mode="json"))
+    assert before.status_code == 200
+    assert before.json()["summary"]["引流人数"] == 1
+
+    def log_rename(path):
+        operation_log_service.create_log(OperationLogCreate(section="客户资料", content="修改昵称"), extra={
+            "method": "PATCH", "path": path, "entity_id": "a",
+            "before_data": {"id": "a", "nickname": old_name}, "after_data": {"nickname": new_name},
+        })
+
+    log_rename("/api/accounts/a")
+    assert service.referral_nickname_aliases(people) == {}
+    log_rename("/api/customers/a")
+    after = client.post("/api/principal/query", json=traffic_query.model_dump(mode="json"))
+    assert after.status_code == 200
+    assert after.json()["summary"]["引流人数"] == 2  # 同一请求键在更名日志入库后失效
+
+    operation_log_service._load()
+    assert service.referral_nickname_aliases(people) == {old_name: new_name}
+    metadata = api.metadata(request, lite=True)
+    assert next(item for item in metadata["referrers"] if item["id"] == "a")["count"] == 2
+    assert any(item["id"] == "a" and item["name"] == new_name for item in metadata["people"])
+    for person_query in (query(), query(person_view="referral")):
+        result = service.analyze(request, person_query)
+        assert result["summary"]["引流人数"] == 2
+        assert result["breakdown"]["traffic"][0]["label"] == new_name
+        detail = detail_page(result["breakdown"], person_query.model_copy(update={
+            "overview_detail": "traffic", "detail_picks": [f"traffic:{new_name}"],
+        }))
+        assert {row["id"] for row in detail["items"]} == {"old", "new"}
+        assert {row["referrer"] for row in detail["items"]} == {new_name}
+    monkeypatch.setattr(api, "audit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api, "_xlsx_response", lambda _sheet, headers, rows, _filename, **_kwargs: [
+        dict(zip(headers, row)) for row in rows
+    ])
+    exported = api.export(query(person_view="referral", export_view="traffic", breakdown=[f"traffic:{new_name}"]), request)
+    assert {row["昵称"] for row in exported} == {"历史客户", "本期客户"}
+    assert {row["引流人"] for row in exported} == {new_name}
+    assert people["old"].referrer == old_name
+    assert people["new"].referrers == [old_name, new_name]
+
+
+def test_referral_aliases_do_not_merge_shared_or_reused_names(monkeypatch):
+    people = {c.id: c for c in [
+        person("a", "甲现在", ""), person("b", "乙现在", ""), person("other", "被重新使用的名字", ""),
+    ]}
+    people["other"].name = "甲早期"
+    history = {"a": {"甲早期", "甲中期", "两人用过的名字", "被重新使用的名字"}, "b": {"两人用过的名字"}}
+    monkeypatch.setattr(operation_log_service, "customer_nickname_history", lambda: history)
+    assert service.referral_nickname_aliases(people) == {"甲早期": "甲现在", "甲中期": "甲现在"}
 
 
 def test_person_stats_include_old_clients_but_exclude_referrer_and_others(personal_data):
@@ -139,6 +209,169 @@ def test_both_metadata_modes_have_same_positive_referrers(personal_data):
     assert {c["id"] for c in api.metadata(request, lite=True)["referrers"]} == {"a", "b"}
 
 
+def test_people_options_include_all_three_roles_and_respect_permissions(personal_data, monkeypatch):
+    request, people, permissions = personal_data
+    people["handler"] = person("handler", "只承接")
+    people["inviter"] = person("inviter", "邀约人")
+    people["old"].referrer_handler = "只承接"
+    lite = api.metadata(request, lite=True)
+    assert lite["handlers"] == api.metadata(request)["handlers"]
+    assert {item["id"]: item["count"] for item in lite["handlers"]} == {"a": 2, "handler": 1, "inviter": 3}
+    assert {item["id"] for item in lite["referrers"]} == {"a", "b"}
+    assert lite["people"] == api.metadata(request)["people"]
+    assert {item["id"]: item["count"] for item in lite["people"]} == {"a": 3, "b": 1, "handler": 1, "inviter": 3}
+    assert lite["organization_referrer_settings"]["org"]["referrer_mode"] == "member"
+    handler_query = query(person_view="handler").model_copy(update={"referrer_id": "handler"})
+    assert service.analyze(request, handler_query)["summary"]["承接人数"] == 0  # 没有交接日期
+    assert service.analyze(request, handler_query)["summary"]["交易笔数"] == 1
+    inviter_query = handler_query.model_copy(update={"referrer_id": "inviter", "person_view": "inviter"})
+    assert overview_metrics(service.analyze(request, inviter_query)["breakdown"], [])["initiated_times"] == 3
+    for selected in ("handler", "inviter"):
+        for view in ("referral", "handler", "inviter"):
+            result = service.analyze(request, query(person_view=view).model_copy(update={"referrer_id": selected}))
+            assert result["summary"].get("引流人数", 0) == 0
+    permissions["principal_person_scope"] = "own"
+    monkeypatch.setattr(service.account_service, "get_account", lambda _: NS(owner="只承接"))
+    assert [item["id"] for item in api.metadata(request, lite=True)["handlers"]] == ["handler"]
+    assert [item["id"] for item in api.metadata(request, lite=True)["people"]] == ["handler"]
+    with pytest.raises(HTTPException) as error:
+        service.analyze(request, inviter_query)
+    assert error.value.status_code == 403
+    permissions["principal_scope"] = "own"
+    assert api.metadata(request, lite=True)["handlers"] == []
+
+
+def test_person_views_scope_handoff_invitations_bookings_and_deals(personal_data, monkeypatch):
+    request, people, _ = personal_data
+    original_visits = service.visit_service.list_basic_visits
+    visits = [v for v in original_visits(set(people)) if v.customer_id != "other"]
+    next(visit for visit in visits if visit.id == "visit-old").created_at = "2026-01-09"
+    visits.extend([
+        NS(id="early-booking", customer_id="other", visit_date="2026-01-31", created_at="2025-12-31",
+           cancelled=True, arrived=False, referrer_handler="引流甲"),
+        NS(id="future-booking", customer_id="new", visit_date="2026-02-02", created_at="2025-12-31T16:20:00Z",
+           cancelled=True, arrived=False, referrer_handler="引流甲"),
+        NS(id="another-inviter", customer_id="new", visit_date="2026-01-20", created_at="2026-01-18",
+           cancelled=False, arrived=True, referrer_handler="引流乙"),
+        NS(id="before-handoff", customer_id="old", visit_date="2026-01-23", created_at="2026-01-10T01:30:00Z",
+           cancelled=True, arrived=False, referrer_handler="引流乙"),
+        NS(id="after-handoff", customer_id="old", visit_date="2026-02-03", created_at="2026-01-11",
+           cancelled=False, arrived=False, referrer_handler="引流乙"),
+    ])
+    monkeypatch.setattr(service.visit_service, "list_basic_visits", lambda ids: [v for v in visits if v.customer_id in ids])
+    people["old"].referrer_handler = "引流甲"
+    people["old"].handoff = NS(handler="引流甲", assigned_at="2026-01-10T02:00:00Z")
+    people["old"].handoff_history = [NS(handler="引流甲", assigned_at="2025-12-31T16:00:00Z"),
+                                     NS(handler="引流甲", assigned_at="2026-01-05"),
+                                     NS(handler="引流乙", assigned_at="2026-01-10")]
+    people["a"].referrer_handler = "引流甲"
+    people["other"].referrer_handler = "引流乙"
+    people["other"].handoff_history = [NS(handler="引流甲", assigned_at="2026-01-20")]
+    collect = service.collect_data
+
+    def collect_with_previous_order(*args, **kwargs):
+        orgs, permissions, events, courses = collect(*args, **kwargs)
+        previous = {**next(event for event in events if event["customer_id"] == "old"),
+                    "date": "2026-01-09", "id": "previous-order"}
+        return orgs, permissions, [*events, previous], courses
+
+    def classify(events, **_):
+        for event in events:
+            event["purchase_rule_keys"] = ["experience"] if event["id"] == "previous-order" else ["conversion"]
+
+    monkeypatch.setattr(service, "collect_data", collect_with_previous_order)
+    monkeypatch.setattr(service.upsell_config_service, "rules_configured", lambda: True)
+    monkeypatch.setattr(service.upsell_config_service, "classify_visible_events", classify)
+    referral_query = query(person_view="referral")
+    handler_query = query(person_view="handler")
+    referral = service.analyze(request, referral_query)
+    handler = service.analyze(request, handler_query)
+    inviter_query = query(person_view="inviter")
+    inviter = service.analyze(request, inviter_query)
+    referral_metrics = overview_metrics(referral["breakdown"], [])
+    handler_metrics = overview_metrics(handler["breakdown"], [])
+    assert referral["summary"]["引流人数"] == handler["summary"]["承接人数"] == 1
+    assert referral_metrics["initiated_times"] == 6
+    assert referral_metrics["booking"] == {"times": 4, "people": 2, "cancel_times": 1, "cancel_people": 1}
+    assert handler_metrics["initiated_times"] == 4 and handler_metrics["initiated_people"] == 2
+    assert handler_metrics["initiated_cancel_times"] == 1
+    assert handler_metrics["booking"] == {"times": 3, "people": 2, "cancel_times": 1, "cancel_people": 1}
+    assert {group["key"]: (group["initiated_count"], group["invite_count"]) for group in handler["breakdown"]["invite_traffic"]} == {
+        "引流甲": (3, 2), "未配置": (1, 1),
+    }
+    inviter_metrics = overview_metrics(inviter["breakdown"], [])
+    assert inviter_metrics["initiated_times"] == 2 and inviter_metrics["initiated_people"] == 1
+    assert inviter_metrics["booking"] == {"times": 2, "people": 2, "cancel_times": 1, "cancel_people": 1}
+    assert inviter["breakdown"]["traffic"] == []
+    assert handler_metrics["traffic_deals"] == 1
+    funnel = handler_metrics["traffic_funnel"]
+    assert (funnel["invited"], funnel["arrived"], funnel["cancelled"], funnel["next_month"]) == (1, 1, 0, 1)
+    assert funnel["experience"] == 0
+    details = {"overview_detail": "invite_records", "arrival_view": "date"}
+    assert {row["id"] for row in detail_page(inviter["breakdown"], inviter_query.model_copy(update=details))["items"]} == {
+        "visit-new", "early-booking",
+    }
+    initiated_details = {**details, "invite_view": "initiated", "detail_picks": ["traffic:引流甲"]}
+    assert {row["id"] for row in detail_page(inviter["breakdown"], inviter_query.model_copy(update=initiated_details))["items"]} == {
+        "visit-new", "future-booking",
+    }
+    assert overview_metrics(inviter["breakdown"], ["traffic:引流乙"])["booking"]["times"] == 1
+    assert overview_metrics(handler["breakdown"], ["inviter:引流乙"])["initiated_times"] == 2
+    traffic = detail_page(handler["breakdown"], handler_query.model_copy(update={"overview_detail": "traffic"}))["items"]
+    assert [(row["id"], row["handoff_date"]) for row in traffic] == [("old", "2026-01-10")]
+    assert {row["customer_id"] for row in service.analyze(request, query(person_view="handler", tab="orders"))["items"]} == {"old", "a"}
+    assert handler["summary"]["交易笔数"] == 3
+    assert {row["customer_id"] for row in service.analyze(request, query(person_view="inviter", tab="orders"))["items"]} == {"new", "other"}
+    assert {row["customer_id"] for row in service.analyze(request, query(person_view="referral", tab="orders"))["items"]} == {"old", "new"}
+    rows = summary_rows(handler, handler_query, "traffic")
+    assert rows[:2] == [["总数", "承接人数", "1 人"], ["总数", "成交总计", "1 笔"]]
+    assert any(row[0] == "承接漏斗" for row in rows)
+    # 当前同名交接的日期优先，有日期但超出周期不能回溯选择旧记录。
+    people["old"].handoff.assigned_at = "2026-02-01"
+    assert service.analyze(request, handler_query)["summary"]["承接人数"] == 0
+    people["old"].handoff = None
+    fallback = service.analyze(request, handler_query)["breakdown"]["traffic"]
+    assert fallback[0]["customers"][0]["handoff_date"] == "2026-01-05"
+
+
+def test_pc_person_view_is_isolated_in_cache_paginated_and_exported(personal_data, monkeypatch, client):
+    _, people, _ = personal_data
+    people["old"].referrer_handler = "引流甲"
+    people["old"].handoff = NS(handler="引流甲", assigned_at="2026-01-10")
+    people["old"].card_status = "有卡"
+    monkeypatch.setattr(api, "audit", lambda *_a, **_k: None)
+    monkeypatch.setattr(api, "_xlsx_response", lambda _sheet, headers, rows, filename, **kwargs: {
+        "headers": headers, "rows": rows, "filename": filename, "summary": kwargs["summary_rows"],
+    })
+    criteria = query(compact_overview=True).model_dump(mode="json", exclude_unset=True)
+
+    def post(path, **updates):
+        response = client.post(f"/api/principal/{path}", json={**criteria, **updates})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    omitted = post("query")
+    referral = post("query", person_view="referral")
+    handler = post("query?first_traffic_page=true", person_view="handler")
+    inviter = post("query", person_view="inviter")
+    assert omitted["overview_metrics"]["initiated_times"] == referral["overview_metrics"]["initiated_times"] == 2
+    assert post("query", overview_detail="invite_records", invite_view="initiated", arrival_view="date")["overview_detail"]["total"] == 2
+    explicit = post("query", person_view="referral", overview_detail="invite_records", invite_view="initiated", arrival_view="date")
+    assert {row["customer_id"] for row in explicit["overview_detail"]["items"]} == {"new", "old"}
+    assert handler["first_traffic_page"]["items"][0]["handoff_date"] == "2026-01-10"
+    assert inviter["overview_metrics"]["booking"]["people"] == 2
+    assert handler["overview_metrics"]["booking"]["people"] == 1
+    detail = post("query", person_view="handler", overview_detail="traffic", detail_picks=["card_status:有卡"], page_size=1)
+    assert [row["id"] for row in detail["overview_detail"]["items"]] == ["old"]
+    empty = post("query", person_view="handler", overview_detail="traffic", detail_picks=["traffic:引流乙"])
+    assert empty["overview_detail"]["total"] == 0
+    exported = post("export", person_view="handler", export_view="traffic")
+    assert exported["filename"].startswith("承接人数_")
+    assert exported["headers"][:2] == ["昵称", "交接日期"]
+    assert [row[:2] for row in exported["rows"]] == [["历史客户", "2026-01-10"]]
+    assert exported["summary"][1] == ["总数", "成交总计", "1 笔"]
+
+
 @pytest.mark.parametrize("values", [{"scope_type": "person", "organization_id": "org"},
                                     {"scope_type": "person", "tab": "conversion"}, {"referrer_id": "a"}])
 def test_conflicting_scope_inputs_are_rejected(values):
@@ -217,6 +450,25 @@ def test_person_courses_count_shared_session_once_and_scope_names_and_service_pe
         ("读书交流｜俱乐部", "读书交流", "俱乐部"),
     ]
     assert "读书会" not in salon_stats["subtypes"][0]["label"]
+
+
+def test_all_three_views_share_teaching_but_use_their_own_participation_cohort(personal_courses):
+    _, people, _ = service.scope(personal_courses)
+    people["old"].referrer_handler = "引流甲"
+    classes = next(load() for kind, _label, load in statistics.COURSE_ACTIVITY_TYPES if kind == "class")
+    next(course for course in classes if course.id == "unrelated").achiever_id = "a"
+    expected = {"referral": {"old", "new"}, "handler": {"old"}, "inviter": {"new", "other"}}
+    for view, participants in expected.items():
+        result = service.analyze(personal_courses, query(person_view=view))
+        assert {row["id"] for row in result["items"]} == {
+            "class:shared", "class:taught-without-referred-clients", "gcs:owner", "eks:parts",
+        }
+        assert result["summary"]["课程数"] == 4
+        assert result["summary"]["课时数"] == 6
+        assert result["summary"]["服务总人数"] == 3
+        assert result["summary"]["服务人次"] == 8
+        details = detail_page(result["breakdown"], query(person_view=view, overview_detail="participation"))
+        assert {row["id"] for row in details["items"]} == participants
 
 
 def test_person_course_filters_participant_view_and_export_share_scope(personal_courses):

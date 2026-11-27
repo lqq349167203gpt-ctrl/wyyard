@@ -16,6 +16,7 @@ from app.services import (
     customer_service,
     customer_tag_service,
     membership_card_service,
+    operation_log_service,
     organization_service,
     position_edit_permission_service,
     project_deduction_service,
@@ -141,6 +142,23 @@ def _visit_creation_day(value) -> str:
     return valid_day(value)
 
 
+def _local_record_datetime(value) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    shanghai = ZoneInfo("Asia/Shanghai")
+    return value.astimezone(shanghai) if value.tzinfo else value.replace(tzinfo=shanghai)
+
+
+def _local_record_day(value) -> str:
+    timestamp = _local_record_datetime(value)
+    return timestamp.date().isoformat() if timestamp else valid_day(value)
+
+
 def _activity_owner_ids(kind, activity) -> set[str]:
     """案主按活动身份去重，深度情绪释放的多个部位不重复计次。"""
     if kind not in {"gcs", "ers", "eks"}:
@@ -157,7 +175,7 @@ def _activity_owner_ids(kind, activity) -> set[str]:
 
 
 def _member_participation_breakdown(
-    member_ids: set[str], start: str, end: str, customers=None, picks=None, *, organization_courses=None,
+    member_ids: set[str] | None, start: str, end: str, customers=None, picks=None, *, organization_courses=None,
 ) -> dict:
     """组织使用已筛选课程，个人使用其引流客户的跨组织参与记录。"""
     from app.api.statistics import (
@@ -218,8 +236,11 @@ def _member_participation_breakdown(
     if organization_courses is not None:
         # 课程数据已按组织、发生日期和实际到场筛选，直接使用同一批参与名单。
         for course in organization_courses:
-            owners = course["service_owner_ids"]
-            participants = course["participant_ids"]
+            owners = course.get("cohort_owner_ids", course["service_owner_ids"])
+            participants = course.get("cohort_participant_ids", course["participant_ids"])
+            if member_ids is not None:
+                owners = [cid for cid in owners if cid in member_ids]
+                participants = [cid for cid in participants if cid in member_ids]
             if not owners and not participants:
                 continue
             kind = course["activity_type"]
@@ -311,7 +332,7 @@ def _member_participation_totals(member_ids: set[str], start: str, end: str) -> 
             "活动参与者次数": totals["participant_count"]}
 
 
-def _traffic_visit_stats(visits, start: str, end: str) -> tuple[dict[str, dict[str, int]], dict[str, str], dict[str, dict]]:
+def _traffic_visit_stats(visits, start: str, end: str, *, start_by_customer=None) -> tuple[dict[str, dict[str, int]], dict[str, str], dict[str, dict]]:
     """按客户统计邀约状态；发起总数由取消、未到场、实际到场三类互斥记录组成。
 
     同时返回首次到店详情（日期/时间/需求/邀约人），供邀约到店列表一人一行使用。
@@ -321,7 +342,8 @@ def _traffic_visit_stats(visits, start: str, end: str) -> tuple[dict[str, dict[s
     arrival_details: dict[str, dict] = {}
     for visit in visits:
         day = valid_day(getattr(visit, "visit_date", ""))
-        if not day or day < start or day > end:
+        customer_start = start if start_by_customer is None else start_by_customer.get(visit.customer_id, "9999-12-31")
+        if not day or day < customer_start or day > end:
             continue
         bucket = stats.setdefault(
             visit.customer_id,
@@ -349,28 +371,40 @@ def _traffic_visit_stats(visits, start: str, end: str) -> tuple[dict[str, dict[s
     return stats, first_arrival, arrival_details
 
 
-def _referral_visit_stats(visits, start: str, period_end: date) -> dict[str, dict[str, int]]:
+def _referral_visit_stats(visits, start: str, period_end: date, *, handoffs=None, actual_end="") -> dict[str, dict[str, int]]:
     """按客户统计新引流人邀约漏斗：不设结束日期上限，约到下月未到场的也计入邀约。"""
     next_year = period_end.year + (period_end.month == 12)
     next_month = f"{next_year:04d}-{period_end.month % 12 + 1:02d}"
     stats: dict[str, dict[str, int]] = {}
     for visit in visits:
         day = valid_day(getattr(visit, "visit_date", ""))
-        if not day or day < start:
+        if not day:
+            continue
+        cancelled = getattr(visit, "cancelled", False)
+        arrived = getattr(visit, "arrived", False) and not cancelled
+        if handoffs is None:
+            invited = day >= start
+            arrived = arrived and invited
+        else:
+            handoff = handoffs.get(visit.customer_id)
+            if not handoff:
+                continue
+            created = _local_record_datetime(visit.created_at)
+            invited = bool(created and created >= handoff and created.date().isoformat() <= actual_end)
+            # 预约的创建时间和实际到访日属于不同阶段。
+            arrived = arrived and handoff.date().isoformat() <= day <= actual_end
+        if not invited and not arrived:
             continue
         bucket = stats.setdefault(
             visit.customer_id,
             {"invited": 0, "effective_invited": 0, "arrived": 0, "cancelled": 0, "next_month": 0},
         )
-        bucket["invited"] += 1
-        if getattr(visit, "cancelled", False):
-            bucket["cancelled"] += 1
-            continue
-        bucket["effective_invited"] += 1
-        if day[:7] == next_month:
-            bucket["next_month"] += 1
-        if getattr(visit, "arrived", False):
-            bucket["arrived"] += 1
+        if invited:
+            bucket["invited"] += 1
+            bucket["cancelled"] += int(cancelled)
+            bucket["effective_invited"] += int(not cancelled)
+            bucket["next_month"] += int(not cancelled and day[:7] == next_month)
+        bucket["arrived"] += int(arrived)
     return stats
 
 
@@ -414,7 +448,8 @@ def _apply_visible_visit_needs(request, arrivals_by_customer: dict[str, list[dic
 
 
 def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] | None = None, course_teacher_id: str = "",
-                 include_teacher_roster: bool = False, course_period: tuple[str, str] | None = None):
+                 include_teacher_roster: bool = False, strict_course_teacher: bool = False,
+                 teacher_roster_ids: set[str] | None = None, course_period: tuple[str, str] | None = None):
     from app.api.statistics import (
         COURSE_ACTIVITY_TYPES,
         _course_activity_hours,
@@ -428,6 +463,7 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
     organizations, customers, permissions = scope(request)
     all_customer_ids = set(customers)
     scoped_course_customers = all_customer_ids if course_customer_ids is None else all_customer_ids & course_customer_ids
+    teacher_roster_ids = all_customer_ids if teacher_roster_ids is None else all_customer_ids & teacher_roster_ids
     org_names = {o.id: o.name for o in organizations}
     all_orgs = organization_service.list_organizations()
     member_orgs = defaultdict(set)
@@ -461,13 +497,14 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
             org_id = next(iter(candidates))
             if org_id not in org_names:
                 continue
-            course_customers = (all_customer_ids if include_teacher_roster and course_teacher_id in teachers
+            teaching_ids = set(getattr(activity, "teacher_ids", []) or []) if strict_course_teacher else teachers
+            course_customers = (teacher_roster_ids if include_teacher_roster and course_teacher_id in teaching_ids
                                 else scoped_course_customers)
-            participants = _course_participant_ids(kind, activity)
+            registered = _course_participant_ids(kind, activity)
             owner_ids = _activity_owner_ids(kind, activity)
             # 案主单独统计，不重复计入参与者。
-            participants -= owner_ids
-            roster_ids = participants & course_customers
+            registered -= owner_ids
+            roster_ids = registered & course_customers
             attended_ids = course_attendance_service.attended_ids(
                 kind, activity.id, arrived_cache.get(day, set()), record=activity, confirmations=confirmations,
             )
@@ -488,7 +525,7 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
                 service_participant_ids = sorted(participants)
                 service_owner_ids = sorted(set(owner_ids) & course_customers & attended_ids)
                 if (course_customer_ids is not None and not service_participant_ids and not service_owner_ids
-                        and course_teacher_id not in teachers):
+                        and course_teacher_id not in teaching_ids):
                     continue
                 coarse_people = [{"id": cid, "name": customer_name(cid)}
                                  for cid in sorted(coarse_customers.get((kind, activity.id), set()) & course_customers)]
@@ -496,7 +533,7 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
                     "id": key, "date": day, "start_time": (getattr(activity, "start_time", "") or "").strip(),
                     "name": name, "type": label, "organization_id": org_id,
                     "organization": org_names[org_id], "teachers": "、".join(filter(None, (customer_name(t) for t in sorted(teachers)))),
-                    "teacher_ids": sorted(teachers),
+                    "teacher_ids": sorted(teaching_ids),
                     "hours": _course_activity_hours(kind, activity),
                     "owner": details["owner_name"], "parts": details["body_part_count"] if kind == "eks" else "",
                     "owner_count": len(service_owner_ids),
@@ -513,6 +550,9 @@ def collect_data(request, *, metadata_only=False, course_customer_ids: set[str] 
                     "course_subtype": getattr(activity, "course_type", "") or "",
                     "details": ["到场｜" + customer_name(cid) for cid in sorted(participants)],
                 }
+                if strict_course_teacher:
+                    row["cohort_owner_ids"] = sorted(owner_ids & scoped_course_customers & attended_ids)
+                    row["cohort_participant_ids"] = sorted(registered & scoped_course_customers & attended_ids)
                 courses.append(row)
             for cid in sorted(participants):
                 events.append({"id": f"attendance:{key}:{cid}", "kind": "attendance", "product": kind,
@@ -735,14 +775,8 @@ def org_referrer_names(org, customers) -> set[str]:
     }
 
 
-def referrer_options(organizations, customers, *, own_scope=False) -> list[dict]:
-    """列出有历史引流客户的个人；仅本人范围仍受可见组织的引流归属限制。"""
-    allowed_names = set().union(*(org_referrer_names(org, customers) for org in organizations))
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    counts = Counter(name for customer in customers.values()
-                     if not valid_day(getattr(customer, "referral_date", ""))
-                     or valid_day(getattr(customer, "referral_date", "")) <= today
-                     for name in customer_referrers(customer))
+def _person_options(organizations, customers, counts, *, own_scope=False) -> list[dict]:
+    allowed_names = set().union(*(org_referrer_names(org, customers) for org in organizations)) if own_scope else None
     by_name = defaultdict(list)
     for cid, customer in customers.items():
         name = (customer.nickname or customer.name or "").strip()
@@ -750,16 +784,58 @@ def referrer_options(organizations, customers, *, own_scope=False) -> list[dict]
             by_name[name].append(cid)
     return sorted(
         [{"id": ids[0], "name": name, "count": counts[name]} for name, ids in by_name.items()
-         if (not own_scope or name in allowed_names) and len(ids) == 1 and counts[name]],
+         if (allowed_names is None or name in allowed_names) and len(ids) == 1 and counts.get(name)],
         key=lambda item: (-item["count"], _collate(item["name"]), item["id"]),
     )
 
 
-def permitted_referrers(request, organizations, customers, permissions) -> list[dict]:
-    """个人仍沿用组织范围，再叠加仅本人限制。"""
-    if not position_edit_permission_service.principal_views(permissions)["person"]:
-        return []
-    options = referrer_options(organizations, customers, own_scope=permissions["principal_scope"] == "own")
+def referral_nickname_aliases(customers) -> dict[str, str]:
+    """把无歧义的历史昵称关联到同一客户 ID 的当前昵称。"""
+    history = operation_log_service.customer_nickname_history()
+    if not history:
+        return {}
+    claims = defaultdict(set)
+    for customer_id, names in history.items():
+        for name in names:
+            claims[name].add(customer_id)
+
+    display_names = defaultdict(set)
+    for customer_id, customer in customers.items():
+        display_name = (customer.nickname or customer.name or "").strip()
+        display_names[display_name].add(customer_id)
+        if display_name in claims:
+            claims[display_name].add(customer_id)
+
+    aliases = {}
+    for previous, ids in claims.items():
+        if len(ids) != 1 or previous == "未配置":
+            continue
+        customer = customers.get(next(iter(ids)))
+        if customer is None:
+            continue
+        current = (customer.nickname or customer.name or "").strip()
+        if current and previous != current and len(display_names[current]) == 1:
+            aliases[previous] = current
+    return aliases
+
+
+def _statistic_referrers(customer, aliases: dict[str, str]) -> list[str]:
+    return list(dict.fromkeys(aliases.get(name, name) for name in customer_referrers(customer)))
+
+
+def referrer_options(organizations, customers, *, own_scope=False, aliases=None) -> list[dict]:
+    """有历史引流客户的人；沿用可见组织的引流归属。"""
+    if aliases is None:
+        aliases = referral_nickname_aliases(customers)
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    counts = Counter(name for customer in customers.values()
+                     if not valid_day(getattr(customer, "referral_date", ""))
+                     or valid_day(getattr(customer, "referral_date", "")) <= today
+                     for name in _statistic_referrers(customer, aliases))
+    return _person_options(organizations, customers, counts, own_scope=own_scope)
+
+
+def _limit_person_options(request, customers, permissions, options) -> list[dict]:
     if permissions.get("principal_person_scope", "all") == "own":
         account = account_service.get_account(getattr(request.state, "user_id", ""))
         owner = (getattr(account, "owner", "") or "").strip()
@@ -767,6 +843,64 @@ def permitted_referrers(request, organizations, customers, permissions) -> list[
         own_id = matches[0] if len(matches) == 1 else None
         options = [item for item in options if item["id"] == own_id]
     return options
+
+
+def permitted_referrers(request, organizations, customers, permissions, *, aliases=None) -> list[dict]:
+    if not position_edit_permission_service.principal_views(permissions)["person"]:
+        return []
+    options = referrer_options(organizations, customers, own_scope=permissions["principal_scope"] == "own", aliases=aliases)
+    return _limit_person_options(request, customers, permissions, options)
+
+
+def permitted_handlers(request, organizations, customers, permissions, *, visits=None) -> list[dict]:
+    if not position_edit_permission_service.principal_views(permissions)["person"]:
+        return []
+    handled = defaultdict(set)
+    for customer_id, customer in customers.items():
+        if name := _handler_name(customer):
+            handled[name].add(customer_id)
+    for visit in visit_service.list_basic_visits(set(customers)) if visits is None else visits:
+        if name := _handler_name(visit):
+            handled[name].add(visit.customer_id)
+    options = _person_options(organizations, customers, {name: len(ids) for name, ids in handled.items()},
+                              own_scope=permissions["principal_scope"] == "own")
+    return _limit_person_options(request, customers, permissions, options)
+
+
+def permitted_people(request, organizations, customers, permissions, *, visits=None, aliases=None) -> list[dict]:
+    if not position_edit_permission_service.principal_views(permissions)["person"]:
+        return []
+    if aliases is None:
+        aliases = referral_nickname_aliases(customers)
+    by_name = defaultdict(set)
+    for cid, customer in customers.items():
+        names = {*_statistic_referrers(customer, aliases), _current_handler(customer)} - {""}
+        for name in names:
+            by_name[name].add(cid)
+    for visit in visit_service.list_basic_visits(set(customers)) if visits is None else visits:
+        if name := _handler_name(visit):
+            by_name[name].add(visit.customer_id)
+    options = _person_options(organizations, customers, {name: len(ids) for name, ids in by_name.items()},
+                              own_scope=permissions["principal_scope"] == "own")
+    return _limit_person_options(request, customers, permissions, options)
+
+
+def _handler_name(record):
+    return (getattr(record, "referrer_handler", "") or "").strip()
+
+
+def _current_handler(customer):
+    handoff = getattr(customer, "handoff", None)
+    return _handler_name(customer) or (handoff.handler.strip() if handoff else "")
+
+
+def _latest_handoff(customer, name):
+    current = getattr(customer, "handoff", None)
+    if current and current.handler.strip() == name and (assigned := _local_record_datetime(current.assigned_at)):
+        return assigned
+    history = getattr(customer, "handoff_history", None) or []
+    return max((assigned for record in history if record.handler.strip() == name
+                and (assigned := _local_record_datetime(record.assigned_at))), default=None)
 
 
 def require_statistics_view(permissions, scope_type):
@@ -1012,6 +1146,11 @@ def _teacher_follow_up_totals(rows):
 
 def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_feedback=False):
     personal_scope = query.scope_type == "person"
+    handler_view = personal_scope and query.person_view == "handler"
+    inviter_view = personal_scope and query.person_view == "inviter"
+    legacy_person = personal_scope and "person_view" not in query.model_fields_set
+    explicit_person = personal_scope and not legacy_person
+    all_referrers = handler_view or inviter_view
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     start = query.date_from.isoformat() if query.date_from else "0001-01-01"
     end = min(query.date_to or today, today).isoformat()
@@ -1022,32 +1161,59 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     personal_customers = {}
     personal_name = ""
     personal_invited_visits = []
+    handoffs = {}
+    handled_dates = {}
     if personal_scope:
         organizations, directory, permissions = scope(request)
         require_statistics_view(permissions, "person")
-        option = next((item for item in permitted_referrers(request, organizations, directory, permissions)
-                       if item["id"] == query.referrer_id), None)
+        visits = visit_service.list_basic_visits(set(directory)) if query.referrer_id else []
+        referral_aliases = referral_nickname_aliases(directory)
+        options = (permitted_people(request, organizations, directory, permissions, visits=visits, aliases=referral_aliases)
+                   if explicit_person else permitted_referrers(request, organizations, directory, permissions, aliases=referral_aliases))
+        option = next((item for item in options if item["id"] == query.referrer_id), None)
         if query.referrer_id and option is None:
-            raise HTTPException(403, "无权查看该个人的经营数据，或该个人暂无引流客户")
+            raise HTTPException(403, "无权查看该个人的经营数据，或该个人暂无归属记录" if explicit_person
+                                else "无权查看该个人的经营数据，或该个人暂无引流客户")
         personal_name = option["name"] if option else ""
         if personal_name:
-            personal_invited_visits = [visit for visit in visit_service.list_basic_visits(set(directory))
-                                       if (getattr(visit, "referrer_handler", "") or "").strip() == personal_name]
-        today_text = today.isoformat()
-        personal_customers = {cid: customer for cid, customer in directory.items()
-                              if personal_name and personal_name in customer_referrers(customer)
-                              and (not valid_day(getattr(customer, "referral_date", ""))
-                                   or valid_day(getattr(customer, "referral_date", "")) <= today_text)}
+            personal_invited_visits = [visit for visit in visits if _handler_name(visit) == personal_name]
+        if handler_view:
+            personal_customers = {cid: customer for cid, customer in directory.items()
+                                  if personal_name and _current_handler(customer) == personal_name}
+            for cid, customer in personal_customers.items():
+                if assigned := _latest_handoff(customer, personal_name):
+                    day = assigned.date().isoformat()
+                    if start <= day <= end:
+                        handoffs[cid] = assigned
+                        handled_dates[cid] = day
+        elif inviter_view:
+            invited_ids = {visit.customer_id for visit in personal_invited_visits
+                           if start <= _local_record_day(visit.created_at) <= end
+                           or start <= valid_day(visit.visit_date) <= invite_end}
+            personal_customers = {cid: directory[cid] for cid in invited_ids if cid in directory}
+        else:
+            personal_customers = {cid: customer for cid, customer in directory.items()
+                                  if personal_name and personal_name in _statistic_referrers(customer, referral_aliases)
+                                  and valid_day(getattr(customer, "referral_date", "")) <= today.isoformat()}
+        org_allowed = position_edit_permission_service.principal_views(permissions)["organization"]
+        teacher_roster_ids = (customer_access_service.visible_customer_ids(request, directory.values())
+                              if explicit_person and not org_allowed else None)
         organizations, permissions, events, courses = collect_data(
             request, course_customer_ids=set(personal_customers), course_teacher_id=query.referrer_id,
-            include_teacher_roster=(not query.participant_history_organization_id
-                                    and position_edit_permission_service.principal_views(permissions)["organization"]),
+            include_teacher_roster=explicit_person or (not query.participant_history_organization_id and org_allowed),
+            strict_course_teacher=explicit_person, teacher_roster_ids=teacher_roster_ids,
             **course_options,
         )
+        course_events = None
+        if explicit_person:
+            course_events = events if teacher_roster_ids is None else [
+                event for event in events if event.get("customer_id") in teacher_roster_ids
+            ]
         events = [event for event in events if event.get("customer_id") in personal_customers]
     else:
         organizations, permissions, events, courses = collect_data(request, **course_options)
         require_statistics_view(permissions, "organization")
+        course_events = None
     chosen = selected_orgs(organizations, query.organization_id)
     access = permissions["customer_access"]["transaction_access"]
     if query.tab in {"orders", "conversion"}:
@@ -1063,8 +1229,11 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                    if course["organization_id"] == history_org and start <= course["date"] <= end
                    and (not query.activity_type or course.get("activity_type") == query.activity_type)
                    and (not query.course_subtype or course.get("course_subtype") == query.course_subtype)
+                   and (not explicit_person or query.referrer_id in course.get("teacher_ids", []))
                    and query.customer_id in set(course.get("participant_ids") or []) | set(course.get("service_owner_ids", course.get("owner_ids", [])) or [])]
-        people = personal_customers if personal_scope else {customer.id: customer for customer in customer_service.list_customers()}
+        people = (directory if explicit_person else personal_customers) if personal_scope else {
+            customer.id: customer for customer in customer_service.list_customers()
+        }
         rows = [row for row in course_participant_rows(records, organizations, customers=people)
                 if row["customer_id"] == query.customer_id]
         rows.sort(key=lambda row: (row["date"], row["course_id"]), reverse=True)
@@ -1143,6 +1312,14 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                      if u.get("settlement_id") in chosen and start <= u.get("deal_date", "") <= end
                      and query.product in {"", "coarse"}]
     ranged_all = [*ranged_orders, *ranged_usages]
+    def in_traffic_period(event):
+        if not handler_view:
+            return not inviter_view
+        day = event.get("deal_date") or event["date"]
+        assigned_day = handled_dates.get(event["customer_id"])
+        return bool(assigned_day and assigned_day <= day)
+
+    traffic_orders = [event for event in ranged_all if in_traffic_period(event)]
     selected_courses = [c for c in courses if c["organization_id"] in chosen and start <= c["date"] <= end]
     if personal_scope:
         selected_courses = [c for c in selected_courses if query.referrer_id in (c.get("teacher_ids") or ())]
@@ -1151,16 +1328,18 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     if query.course_subtype:
         selected_courses = [c for c in selected_courses if c.get("course_subtype") == query.course_subtype]
     first_arrival = {}
-    for event in sorted((e for e in events if e["kind"] == "attendance"), key=lambda e: e["date"]):
+    course_events = events if course_events is None else course_events
+    for event in sorted((e for e in course_events if e["kind"] == "attendance"), key=lambda e: e["date"]):
         first_arrival.setdefault(event["customer_id"], event["date"])
     # 课程强关联成交：明确挂在这门课上的成交（比如粗门次卡扣卡时要选课程）
     course_related = defaultdict(list)
-    for usage in coarse_usages:
-        if usage.get("course_key"):
+    for usage in course_events:
+        if usage["kind"] == "coarse_usage" and usage.get("course_key"):
             course_related[usage["course_key"]].append(usage)
     purchases_by_day_org = defaultdict(list)
-    for purchase in purchases:
-        purchases_by_day_org[(purchase["date"], purchase["organization_id"])].append(purchase)
+    for purchase in course_events:
+        if purchase["kind"] == "purchase":
+            purchases_by_day_org[(purchase["date"], purchase["organization_id"])].append(purchase)
     for course in selected_courses:
         ids = set(course["participant_ids"])
         # 明细里先放一条课程本身，保证点任何一个数字都能看到这门课的信息
@@ -1206,17 +1385,22 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     if query.tab == "overview" or (query.tab == "orders" and query.include_overview):
         # 明细沿用实际统计边界（结束日期最多到今天），不由前端重新推算。
         breakdown["record_period"] = {"from": start, "to": end}
+        if handler_view:
+            breakdown["record_period"]["invite_to"] = invite_end
         # 引流人存在客户档案上，这里按可见范围取一次客户（只经营概况需要）
         _, customers, _ = scope(request)
         if personal_scope:
             customers = personal_customers
-        invited_arrivals = {
-            visit.customer_id for visit in personal_invited_visits
-            if visit.arrived and not visit.cancelled and start <= valid_day(visit.visit_date) <= end
-        }
+        participation_ids = None if not personal_scope else set(personal_customers)
+        participation_courses = (selected_courses if not personal_scope else
+                                 [c for c in courses if c["organization_id"] in chosen and start <= c["date"] <= end])
+        if legacy_person:
+            participation_ids = {visit.customer_id for visit in personal_invited_visits
+                                 if visit.arrived and not visit.cancelled and start <= valid_day(visit.visit_date) <= end}
+            participation_courses = None
         participation = _member_participation_breakdown(
-            invited_arrivals, start, end, directory if personal_scope else customers, query.breakdown,
-            organization_courses=None if personal_scope else selected_courses,
+            participation_ids, start, end, directory if personal_scope else customers, query.breakdown,
+            organization_courses=participation_courses,
         )
         breakdown["participation"] = participation
         participation_totals = participation["overall"]
@@ -1302,6 +1486,8 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         referral_directory = {
             customer.id: customer for customer in customer_service.list_customers()
         }
+        if not personal_scope:
+            referral_aliases = referral_nickname_aliases(referral_directory)
 
         def referrer_name(customer_id: str) -> str:
             customer = referral_directory.get(customer_id)
@@ -1334,10 +1520,10 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         ]
         customer_upsell_levels: dict[str, set[str]] = defaultdict(set)
         upsell_customer_ids = {
-            order["customer_id"] for order in ranged_all
+            order["customer_id"] for order in traffic_orders
             if order.get("customer_id") and order.get("is_upsell")
         }
-        for order in ranged_all:
+        for order in traffic_orders:
             customer_products[order["customer_id"]][order["product"]] += 1
             if order["product"] == "membership" and order.get("subtype"):
                 customer_subtypes[order["customer_id"]][order["subtype"]] += 1
@@ -1355,7 +1541,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         if upsell_config_service.rules_configured():
             for event in events:
                 if (event.get("kind") == "attendance" and event["organization_id"] in chosen
-                        and start <= event["date"] <= end):
+                        and start <= event["date"] <= end and in_traffic_period(event)):
                     customer_upsell_levels[event["customer_id"]].update(event.get("purchase_rule_keys") or [])
         # 引流客户按流量来源、客户标签继续筛选
         visible_tags = customer_tag_service.visible_tags_by_customer(getattr(request.state, "user_id", ""))
@@ -1366,7 +1552,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         allowed_profile_fields = [key for key in PROFILE_FIELD_KEYS if sensitive_fields.get(key)]
         # 未填引流人的客户统一归到「未配置」，避免总数对不上客户资料
         UNASSIGNED_REFERRER = "未配置"
-        include_unassigned = not personal_scope and any(
+        include_unassigned = all_referrers or not personal_scope and any(
             getattr(org, "include_unassigned_referrers", True)
             for org in organizations if org.id in chosen
         )
@@ -1376,13 +1562,18 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         def referral_in_period(day):
             return start <= day <= end if day else not (query.date_from or query.date_to)
 
+        def traffic_in_period(entry):
+            if inviter_view:
+                return False
+            return entry["id"] in handled_dates if handler_view else referral_in_period(entry["referral_date"])
+
         for customer in customers.values():
-            referrers = customer_referrers(customer)
+            referrers = _statistic_referrers(customer, referral_aliases)
             if not referrers:
                 if not include_unassigned:
                     continue
                 referrers = [UNASSIGNED_REFERRER]
-            else:
+            elif not all_referrers:
                 referrers = [name for name in referrers if name in member_names]
             if not referrers:
                 continue
@@ -1393,6 +1584,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                 "id": customer.id,
                 "name": customer.nickname or customer.name or "未命名",
                 "referral_date": valid_day(getattr(customer, "referral_date", "")),
+                **({"handoff_date": handled_dates.get(customer.id, "")} if handler_view else {}),
                 "deals": sum(counts.values()),
                 "is_upsell": customer.id in upsell_customer_ids,
                 "products": [{"key": key, "label": product_labels[key], "count": counts[key]}
@@ -1422,14 +1614,24 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         ]
         # 引流客户的邀约 / 取消邀约 / 到店 / 平均到店间隔：按统计区间，口径与客户详情一致
         referred_ids = {entry["id"] for entry in traffic_entries if entry.get("id")}
-        basic_visits = visit_service.list_basic_visits(referred_ids)
+        if personal_scope:
+            sources = personal_invited_visits if inviter_view else visits
+            basic_visits = [visit for visit in sources if visit.customer_id in referred_ids]
+        else:
+            basic_visits = visit_service.list_basic_visits(referred_ids)
         visit_stats, first_arrival, arrival_details = _traffic_visit_stats(basic_visits, start, invite_end)
-        referral_visit_stats = _referral_visit_stats(basic_visits, start, query.date_to or today)
+        referral_visit_stats = _referral_visit_stats(
+            basic_visits, start, query.date_to or today,
+            handoffs=handoffs if handler_view else None, actual_end=end,
+        )
         # 参与活动：该客户在统计区间内到场参与的课程/活动场次
         activity_keys = defaultdict(list)
+        handled_activity_keys = defaultdict(list)
         for event in events:
             if event.get("kind") == "attendance" and start <= event.get("date", "") <= end:
                 activity_keys[event["customer_id"]].append(event["course_key"])
+                if handler_view and in_traffic_period(event):
+                    handled_activity_keys[event["customer_id"]].append(event["course_key"])
         # 当日成交：笔数给原列表，成交内容给日期卡片。含粗门次卡扣卡。
         purchase_counts: Counter = Counter()
         same_day_deal_labels: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -1571,7 +1773,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             counter = Counter()
             seen = set()
             for entry in traffic_entries:
-                if not referral_in_period(entry["referral_date"]):
+                if not traffic_in_period(entry):
                     continue
                 if matched(entry, prefix):
                     for value in values_of(entry):
@@ -1581,24 +1783,24 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                             counter[value] += 1
             return [{"key": name, "label": name, "count": count} for name, count in counter.most_common()]
 
-        # 个人发起邀约按邀约人查全量可见记录；本期预约仍只查个人引流客户。
         entry_by_id = {entry.get("id", ""): entry for entry in traffic_entries if entry.get("id")}
-        initiated_visits = personal_invited_visits if personal_scope else basic_visits
+        initiated_visits = personal_invited_visits if legacy_person else basic_visits
         inviter_records: dict[str, list[dict]] = defaultdict(list)
         for visit in initiated_visits:
             # “发起邀约”看的是这条邀约何时被创建，而不是客户预计哪天到访。
-            day = valid_day(getattr(visit, "created_at", ""))
+            created_at = getattr(visit, "created_at", "")
+            day = _local_record_day(created_at) if personal_scope and not legacy_person else valid_day(created_at)
             inviter = (getattr(visit, "referrer_handler", "") or "").strip() or "未配置"
-            if not day or day < start or day > end or (personal_scope and inviter != personal_name):
+            if not day or day < start or day > end:
                 continue
             customer_id = getattr(visit, "customer_id", "")
             entry = entry_by_id.get(customer_id)
-            if entry is None and personal_scope:
+            if entry is None and legacy_person:
                 customer = directory.get(customer_id)
                 if customer is not None:
                     entry = {
                         "name": customer.nickname or customer.name or "未命名",
-                        "referrer": "、".join(customer_referrers(customer)),
+                        "referrer": "、".join(_statistic_referrers(customer, referral_aliases)),
                         "referrer_handler": getattr(customer, "referrer_handler", "") or "",
                         "identity": getattr(customer, "member_type", "") or "未配置",
                         "card_status": getattr(customer, "card_status", ""),
@@ -1619,14 +1821,15 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             inviter_records[inviter].append({
                 "id": getattr(visit, "id", ""),
                 "date": day,
-                "age_date": _visit_creation_day(getattr(visit, "created_at", "")),
+                "age_date": day if personal_scope and not legacy_person else _visit_creation_day(created_at),
                 "visit_date": valid_day(getattr(visit, "visit_date", "")),
                 "arrive_time": (getattr(visit, "visit_time", "") or "").strip(),
                 "customer_id": customer_id,
                 "customer": entry.get("name", "") or "未命名客户",
                 "name": entry.get("name", "") or "未命名客户",
                 "identity": entry.get("identity", "") or "未配置", "card_status": entry.get("card_status", ""), "card_status_tone": entry.get("card_status_tone", "neutral"),
-                "referrer": entry.get("referrer", ""),
+                "referrer": "、".join(_statistic_referrers(directory[customer_id], referral_aliases)) or UNASSIGNED_REFERRER
+                if all_referrers else entry.get("referrer", ""),
                 "referrer_handler": entry.get("referrer_handler", ""),
                 "follow_up_status": entry.get("follow_up_status", ""),
                 "traffic_source": entry.get("traffic_source", ""),
@@ -1664,16 +1867,34 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
 
         breakdown["traffic"] = []
         breakdown["invite_traffic"] = []
+        handled_visit_stats = {}
+        if handoffs:
+            handled_visit_stats, _, _ = _traffic_visit_stats(basic_visits, start, invite_end, start_by_customer=handled_dates)
+        initiated_by_customer = Counter(
+            record["customer_id"] for records in inviter_records.values() for record in records
+        ) if all_referrers else None
         for name, _items in sorted(referred.items(), key=lambda pair: (-len(traffic_by_referrer.get(pair[0], [])), pair[0])):
             group = traffic_by_referrer.get(name)
             if not group:
                 continue
             initiated_count, invited_count = _visit_totals(group)
+            if initiated_by_customer is not None:
+                initiated_count = sum(initiated_by_customer[entry["id"]] for entry in group)
             breakdown["invite_traffic"].append({"key": name, "label": name, "count": len(group), "customers": group,
                                                 "initiated_count": initiated_count, "invite_count": invited_count})
-            group = [entry for entry in group if referral_in_period(entry["referral_date"])]
+            group = [entry for entry in group if traffic_in_period(entry)]
             if not group:
                 continue
+            if handler_view:
+                scoped_entries = []
+                for entry in group:
+                    cid = entry["id"]
+                    visit_counts = handled_visit_stats.get(cid, {})
+                    activities = handled_activity_keys.get(cid, [])
+                    scoped_entries.append({**entry, **{
+                        f"{key}_count": visit_counts.get(key, 0) for key in ("initiated", "invite", "cancel", "no_show", "arrive")
+                    }, "activity_keys": activities, "activity_count": len(activities)})
+                group = scoped_entries
             initiated_count, invited_count = _visit_totals(group)
             group_products = Counter()
             for entry in group:
@@ -1734,8 +1955,10 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         breakdown["purchase_rules_configured"] = upsell_config_service.rules_configured()
         # 前端「列表设置」按这个决定哪些敏感列可以出现
         breakdown["traffic_profile_fields"] = allowed_profile_fields
-        summary["引流人数"] = len({entry["id"] for entry in traffic_entries
-                                 if referral_in_period(entry["referral_date"])})
+        if not inviter_view:
+            summary["承接人数" if handler_view else "引流人数"] = len({
+                entry["id"] for entry in traffic_entries if traffic_in_period(entry)
+            })
         summary["课程当日成交数"] = sum(c.get("same_day_deals", 0) for c in selected_courses)
         summary["课程关联成交数"] = sum(c.get("related_deals", 0) for c in selected_courses)
     if query.tab == "conversion":
@@ -1747,9 +1970,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     elif query.tab == "orders":
         rows = [r for r in ranged_orders if not query.order_filter or query.order_filter in r.get("purchase_rule_keys", []) or r["order_kind"] == query.order_filter]
         if query.product in {"", "coarse"}:
-            for usage in events:
-                if usage["kind"] != "coarse_usage" or usage.get("settlement_id") not in chosen or not start <= usage.get("deal_date", "") <= end:
-                    continue
+            for usage in ranged_usages:
                 if query.order_filter and query.order_filter not in usage.get("purchase_rule_keys", []) and usage.get("order_kind") != query.order_filter:
                     continue
                 rows.append({**usage, "date": usage["deal_date"], "organization": usage["settlement"],
@@ -1858,8 +2079,14 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
     if "活动参与次数" in summary:
         participation_notice = ("活动参与按所选本人邀约且在所选期间实际到店的客户统计；课程数据按本人授课场次统计。"
                                 if personal_scope else "活动参与统计所选组织活动中实际到场的案主和参与者，不限制客户的引流人。")
-        if personal_scope:
+        if handler_view:
+            participation_notice = "承接人数及效果按当前承接人及交接日期统计，其余客户数据按本人承接客户统计，课程按本人任课统计。"
+        elif inviter_view:
+            participation_notice = "发起邀约与本期预约按本人作为邀约人的记录统计。活动参与与成交统计本人本期邀约客户，课程按本人任课统计。"
+        elif legacy_person:
             participation_notice += "发起邀约按所选本人发起的记录统计，本期预约按所选个人引流客户的预约到访日期统计。"
+        elif personal_scope:
+            participation_notice = "邀约、预约、活动参与与成交按本人引流客户统计，课程按本人担任课程老师的场次统计。"
     return {"summary": summary, "breakdown": breakdown, "list_summary": picked_summary, "columns": [{"key": k, "label": label} for k, label in columns],
             "items": safe_rows, "teacher_group_totals": teacher_group_totals,
             "total": total, "page": page, "page_size": query.page_size, "total_pages": max(1, (total + query.page_size - 1) // query.page_size),

@@ -82,7 +82,7 @@ function activityTypeLabel(activity: Activity) {
   return activity.type === "沙龙活动" ? (activity.subtype || "未分类") : (activity.type || "其他活动")
 }
 
-export function MemberParticipationList({ query, period, showOwners, onOpenCustomer, onExport, busy, exportDisabled }: {
+export function MemberParticipationList({ query, period, showOwners, onOpenCustomer, onExport, busy, exportDisabled, previewMembers, enabled }: {
   query: PrincipalQuery
   period: string
   showOwners: boolean
@@ -90,11 +90,18 @@ export function MemberParticipationList({ query, period, showOwners, onOpenCusto
   onExport: () => void
   busy: boolean
   exportDisabled: boolean
+  previewMembers?: PrincipalParticipationMember[]
+  enabled: boolean
 }) {
   const detailQuery: PrincipalQuery = { ...query, overview_detail: "participation", detail_sort_by: "" }
   const queryKey = JSON.stringify(detailQuery)
-  const pagination = useServerPagination<PrincipalParticipationMember>((page, size) =>
-    principalApi.details(detailQuery, page, size), { pageSize: 20, queryKey })
+  const pagination = useServerPagination<PrincipalParticipationMember>(async (page, size) => {
+    if (!previewMembers) return principalApi.details(detailQuery, page, size)
+    const totalPages = Math.max(1, Math.ceil(previewMembers.length / size))
+    const currentPage = Math.min(page, totalPages)
+    return { items: previewMembers.slice((currentPage - 1) * size, currentPage * size),
+      total: previewMembers.length, page: currentPage, page_size: size, total_pages: totalPages }
+  }, { pageSize: 20, queryKey, enabled })
   const [expanded, setExpanded] = useState<{ key: string; ids: Set<string> }>({ key: "", ids: new Set() })
   const toggleExpanded = (id: string) => setExpanded(current => {
     const ids = new Set(current.key === queryKey ? current.ids : [])
@@ -104,10 +111,10 @@ export function MemberParticipationList({ query, period, showOwners, onOpenCusto
   })
 
   return (
-    <section aria-label="成员活动参与列表" aria-busy={pagination.loading} className="mt-4">
+    <section aria-label="客户活动参与列表" aria-busy={pagination.loading} className="mt-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-0.5">
         <div className="text-[13px] text-[#2b2f36]">
-          <span className="font-medium">{period} · 活动参与</span>
+          <span className="font-medium">{period} · 客户活动参与</span>
           <span className="ml-2 text-[12px] text-[#8f959e]">共 {pagination.totalItems} 人</span>
         </div>
         <div className="flex items-center gap-3">

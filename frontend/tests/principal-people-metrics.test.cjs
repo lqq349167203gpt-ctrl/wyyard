@@ -5,18 +5,28 @@ const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
 const React = require('react')
+const { renderToStaticMarkup } = require('react-dom/server')
 
 const source = fs.readFileSync(path.join(__dirname, '../src/pages/principal/index.tsx'), 'utf8')
-const metricsSource = source.slice(source.indexOf('  const overviewCards ='), source.indexOf('  const showTrafficList ='))
-function metrics(group) {
+const metricsSource = source.slice(source.indexOf('  const ageSubtitle ='), source.indexOf('  const showTrafficList ='))
+function metrics(group, trafficFunnel, showingInitiatedInvites = false, personView) {
   const context = {
-    React, overviewGroup: group, personalScope: false, showParticipationOwners: true,
-    trafficVisitStats: { invitedCount: 12, invitedPeople: 3, cancelledCount: 4, cancelledPeople: 2,
-      noShowCount: 3, noShowPeople: 1, arrivedCount: 5, arrivedPeople: 2 },
-    inviteInitiatedTotal: 15, inviteInitiatedPeople: 4,
-    overviewMetrics: {}, listScope: { 上课人数: 3, 上课人次: 12, 服务总人数: 4, 服务人次: 20, 服务案主人数: 2, 服务参与者人数: 3, 升单人: 2, 升单量: 6 },
-    result: { summary: { 活动参与次数: 18, 活动案主次数: 6, 活动参与者次数: 12 } },
-    breakdown: { participation: { overall: { people: 5, owner_people: 2, participant_people: 4 }, totals: { people: 3, owner_people: 1, participant_people: 3 } } },
+    React, overviewGroup: group, personalScope: !!personView, supportsPersonViews: !!personView,
+    handlerScope: personView === 'handler', inviterScope: personView === 'inviter',
+    trafficDealTotal: 9, showParticipationOwners: true, organizationReferralHint: '按组织成员统计（含未配置）。',
+    booking: { times: 12, people: 3, cancel_times: 4, cancel_people: 2 },
+    showingInitiatedInvites,
+    inviteAge: { people: { new: 1, old: 2 }, times: { new: 4, old: 8 },
+      cancel_people: { new: 1, old: 1 }, cancel_times: { new: 2, old: 2 } },
+    ageTotals: { initiated: { people: { new: 2, old: 2 } }, booking: { people: { new: 1, old: 2 } } },
+    participationAge: { people: { new: 1, old: 2 }, times: { new: 3, old: 5 } },
+    overviewMetrics: { initiated_times: 15, initiated_people: 4, initiated_cancel_times: 5, initiated_cancel_people: 2, traffic_funnel: trafficFunnel, traffic_count: 12 },
+    listScope: { 上课人数: 3, 服务总人数: 4, 服务案主人数: 2, 服务参与者人数: 3, 服务人次: 20, 服务案主人次: 8, 服务参与人次: 12, 升单人: 2, 升单量: 6 },
+    result: { summary: { 活动参与次数: 18, 活动案主次数: 6, 活动参与者次数: 12, 承接人数: 4 } },
+    breakdown: { participation: {
+      overall: { people: 5, owner_people: 2, participant_people: 4, count: 18, owner_count: 6, participant_count: 12 },
+      totals: { people: 3, owner_people: 1, participant_people: 3, count: 8, owner_count: 2, participant_count: 6 },
+    } },
   }
   vm.runInNewContext(ts.transpileModule(metricsSource + '\nglobalThis.output = { overviewCards, panelMetrics }', {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 },
@@ -24,20 +34,83 @@ function metrics(group) {
   return context.output
 }
 
-test('顶部邀约和活动采用后端去重人数，不把记录次数换单位冒充人数', () => {
+test('本期预约卡片显示记录总数，并拆开人数、次数和取消', () => {
   const { overviewCards, panelMetrics } = metrics('invite')
-  assert.equal(overviewCards.find(x => x.id === 'invite').value, '3')
-  assert.equal(overviewCards.find(x => x.id === 'invite').unit, '人')
+  assert.deepEqual(Array.from(overviewCards.slice(1, 3), x => [x.title, x.value, x.unit]), [
+    ['发起邀约数', '15', '次'], ['客户本期预约', '12', '次'],
+  ])
   assert.equal(overviewCards.find(x => x.id === 'participation').value, '5')
-  assert.deepEqual(Array.from(panelMetrics, x => x.text), ['3 人', '2 人', '1 人', '2 人', '4 人'])
+  assert.deepEqual(Array.from(panelMetrics, x => [x.label, x.text]), [
+    ['本期预约人数', '3 人'], ['本期预约次数', '12 次'], ['取消人数', '2 人'], ['取消次数', '4 次'],
+  ])
+  assert.deepEqual(Array.from(metrics('invite', undefined, true).panelMetrics, x => x.text), ['15 次', '4 人', '5 次', '2 人'])
+  for (const panel of [panelMetrics, metrics('invite', undefined, true).panelMetrics]) {
+    for (const item of panel) {
+      assert.match(renderToStaticMarkup(item.sub), /新人/)
+      assert.match(renderToStaticMarkup(item.sub), /老人/)
+    }
+  }
 })
 
-test('活动、上课、服务及升单使用所选范围人数，删除重复次数指标', () => {
-  assert.deepEqual(Array.from(metrics('participation').panelMetrics, x => x.text), ['3 人'])
+test('活动参与总人数和总次数只显示新人和老人拆分', () => {
+  const { overviewCards, panelMetrics: participation } = metrics('participation')
+  assert.equal(overviewCards.find(x => x.id === 'participation').sub, '共 18 次')
+  assert.deepEqual(Array.from(participation, x => [x.label, x.text]), [
+    ['活动参与人数', '3 人'], ['活动参与次数', '8 次'],
+  ])
+  const counts = renderToStaticMarkup(participation[1].sub)
+  assert.match(counts, /新人 3 次/)
+  assert.match(counts, /老人 5 次/)
+  assert.doesNotMatch(counts, /案主|参与者/)
+  const people = renderToStaticMarkup(participation[0].sub)
+  assert.match(people, /新人 1 人/)
+  assert.match(people, /老人 2 人/)
+  assert.doesNotMatch(people, /案主|参与者/)
+})
+
+test('课程数据展示去重服务人数，服务人次按身份拆分', () => {
   const courses = metrics('courses').panelMetrics
-  assert.equal(courses.find(x => x.label === '上课人数').text, '3 人')
-  assert.equal(courses.find(x => x.label === '服务人数').text, '4 人')
+  assert.deepEqual(Array.from(courses, metric => metric.label), ['课程数', '服务人数', '服务人次'])
+  const service = courses.find(x => x.label === '服务人数')
+  assert.equal(service.text, '4 人')
+  const people = renderToStaticMarkup(service.sub)
+  assert.match(people, /案主人数 2 人/)
+  assert.match(people, /参与者人数 3 人/)
+  const visits = courses.find(x => x.label === '服务人次')
+  assert.equal(visits.text, '20 人次')
+  const roles = renderToStaticMarkup(visits.sub)
+  assert.match(roles, /案主人次 8 人次/)
+  assert.match(roles, /参与者人次 12 人次/)
+})
+
+test('升单使用所选范围人数', () => {
   const deals = metrics('deals').panelMetrics
   assert.equal(deals.find(x => x.label === '升单人数').text, '2 人')
   assert.equal(deals.some(x => x.label === '升单量'), false)
+})
+
+test('引流邀约数展开显示取消和下月人数，并区分真实零值和旧接口缺少的数据', () => {
+  const [inviteCount] = metrics('traffic', { invited: 7, cancelled: 0, next_month: 3 }).panelMetrics
+  assert.equal(inviteCount.label, '邀约数（含已取消与下月）')
+  assert.equal(inviteCount.text, '7 人')
+  assert.equal(inviteCount.help, undefined)
+  const details = renderToStaticMarkup(inviteCount.sub)
+  assert.match(details, /取消 0 人/)
+  assert.match(details, /下月 3 人/)
+  const [legacy] = metrics('traffic', { invited: 7 }).panelMetrics
+  assert.match(renderToStaticMarkup(legacy.sub), /下月 —/)
+})
+
+test('承接人数显示交接后的成交和七项漏斗，邀约视角没有漏斗', () => {
+  const { overviewCards, panelMetrics } = metrics('traffic', { invited: 7 }, false, 'handler')
+  const card = overviewCards[0]
+  assert.deepEqual([card.title, card.value, card.sub], ['承接人数（效果）', '4', '成交 9 笔'])
+  assert.match(card.help, /交接后/)
+  assert.equal(panelMetrics.length, 7)
+  assert.equal(metrics('traffic', { invited: 7 }, false, 'referral').panelMetrics.length, 7)
+  assert.equal(metrics('traffic', { invited: 7 }, false, 'inviter').panelMetrics.length, 0)
+  for (const view of ['referral', 'handler', 'inviter']) {
+    assert.equal(metrics('courses', undefined, false, view).overviewCards.find(card => card.id === 'courses').title, '授课数据')
+  }
+  assert.equal(metrics('courses').overviewCards.find(card => card.id === 'courses').title, '开课数据')
 })

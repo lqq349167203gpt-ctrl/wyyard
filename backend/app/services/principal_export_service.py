@@ -21,7 +21,7 @@ def export_group(query) -> str:
 
 
 def export_filename(result: dict, query) -> str:
-    titles = {"traffic": "引流人数", "invite": "邀约到店", "participation": "活动参与",
+    titles = {"traffic": "承接人数" if query.person_view == "handler" else "引流人数", "invite": "邀约到店", "participation": "活动参与",
               "courses": "课程数据", "deals": "成交量"}
     title = titles.get(export_group(query), "转化分析" if query.tab == "conversion" else "课程数据")
     if query.export_view == "invite_records":
@@ -58,16 +58,23 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
             add(category, item.get("label") or item["key"], item.get("count"), unit)
 
     if group == "traffic":
-        add("总数", "引流人数", summary.get("引流人数"), "人")
+        handler_view = query.person_view == "handler"
+        label = "承接人数" if handler_view else "引流人数"
+        add("总数", label, summary.get(label), "人")
         metrics = overview_metrics(breakdown, query.detail_picks or query.breakdown)
         funnel = metrics["traffic_funnel"]
+        if handler_view:
+            add("总数", "成交总计", metrics["traffic_deals"], "笔")
         if metrics["traffic_count"]:
-            add("引流漏斗", "邀约数（含已取消与下月）", funnel["invited"], "人")
-            add("引流漏斗", "取消", funnel["cancelled"], "人")
-            add("引流漏斗", "下月", funnel["next_month"], "人")
+            funnel_label = "承接漏斗" if handler_view else "引流漏斗"
+            add(funnel_label, "邀约数（含已取消与下月）", funnel["invited"], "人")
+            add(funnel_label, "取消", funnel["cancelled"], "人")
+            add(funnel_label, "下月", funnel["next_month"], "人")
+            rate = round(funnel["invited"] * 100 / metrics["traffic_count"], 1)
+            rows.append([funnel_label, "邀约率（含已取消与下月）", f"{rate:g}%"])
             for key, label in (("arrived", "实际到场数"), ("experience", "体验数"), ("conversion", "转化数"),
                                ("upsell", "升单数"), ("repurchase", "复购数")):
-                add("引流漏斗", label, funnel[key], "人")
+                add(funnel_label, label, funnel[key], "人")
         options("引流人", breakdown.get("traffic"))
         filters = breakdown.get("traffic_filters") or {}
         for key, label in (("identity", "会员身份"), ("card_status", "当前卡次"), ("upsell", "升单情况"),

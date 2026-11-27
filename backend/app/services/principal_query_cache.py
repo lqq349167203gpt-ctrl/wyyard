@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from app.services import (
     customer_access_service,
+    operation_log_service,
     position_edit_permission_service,
     principal_mobile_service,
     principal_response_service,
@@ -34,9 +35,13 @@ _MAX_ROWS = 10000
 _MAX_INFLIGHT = 2
 
 
+def _statistics_revision() -> tuple[int, int]:
+    return data_revision(), operation_log_service.customer_nickname_revision()
+
+
 def query_result(request, query, *, first_traffic_page=False, customer_age=""):
     # 两端复用同一安全机制；mobile_group 在条件键中，手机裁剪仍由原入口完成。
-    version = data_revision()
+    version = _statistics_revision()
     roles = get_request_roles(request)
     permissions = position_edit_permission_service.get_permissions(roles)
     # 邀约人与引流人在明细阶段筛选，避免漏掉本期发起、跨期预约的记录。
@@ -51,7 +56,10 @@ def query_result(request, query, *, first_traffic_page=False, customer_age=""):
         "detail_picks", "detail_quick_filter", "detail_sort_by", "detail_sort_order", "arrival_view",
     })
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    key = json.dumps([getattr(request.state, "user_id", ""), getattr(request.state, "user_owner", ""), roles, permissions, criteria, version, day], ensure_ascii=False, sort_keys=True)
+    # 未传视角的旧端和显式引流视角使用不同的个人统计口径。
+    explicit_person_view = query.scope_type == "person" and "person_view" in query.model_fields_set
+    key = json.dumps([getattr(request.state, "user_id", ""), getattr(request.state, "user_owner", ""), roles, permissions,
+                      criteria, explicit_person_view, version, day], ensure_ascii=False, sort_keys=True)
     while True:
         with _lock:
             cached = _entries.get(key)
@@ -73,10 +81,10 @@ def query_result(request, query, *, first_traffic_page=False, customer_age=""):
             if query.course_view == "participant" and not query.participant_history_organization_id:
                 result = {**result, "_participant_cards": principal_service.participant_course_cards(result["items"])}
             # 计算期间如有写入，不复用可能跨版本的结果。
-            if version == data_revision() and len(result["items"]) <= _MAX_ROWS:
+            if version == _statistics_revision() and len(result["items"]) <= _MAX_ROWS:
                 isolated = deepcopy(result)
                 with _lock:
-                    if version == data_revision():
+                    if version == _statistics_revision():
                         _entries[key] = (time.monotonic(), isolated)
                         _entries.move_to_end(key)
                         while len(_entries) > _MAX_ENTRIES:

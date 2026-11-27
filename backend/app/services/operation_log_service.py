@@ -1,5 +1,7 @@
 import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Dict, List, Optional
 
 from app.models.operation_log import OperationLog, OperationLogCreate
@@ -8,14 +10,53 @@ from app.utils.page_labels import canonical_page_name
 
 FILENAME = "operation_logs.json"
 _logs: Dict[str, OperationLog] = {}
+_nickname_changes: dict[str, set[str]] = defaultdict(set)
+_nickname_lock = Lock()
+_nickname_revision = 0
+
+
+def _index_nickname_change(log: OperationLog) -> None:
+    """只使用客户本人资料成功改名时的结构化快照，按档案 ID 关联旧名。"""
+    global _nickname_revision
+    if log.method not in {"PUT", "PATCH"} or not log.entity_id:
+        return
+    if log.path.rstrip("/") not in {f"/api/customers/{log.entity_id}", f"/api/healing-records/{log.entity_id}"}:
+        return
+    before, after = log.before_data, log.after_data
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.get("id") != log.entity_id:
+        return
+    previous, current = before.get("nickname"), after.get("nickname")
+    if not isinstance(previous, str) or not isinstance(current, str):
+        return
+    previous, current = previous.strip(), current.strip()
+    if not previous or not current or previous == current:
+        return
+    with _nickname_lock:
+        names = _nickname_changes[log.entity_id]
+        if previous not in names:
+            names.add(previous)
+            _nickname_revision += 1
+
+
+def customer_nickname_history() -> dict[str, frozenset[str]]:
+    with _nickname_lock:
+        return {customer_id: frozenset(names) for customer_id, names in _nickname_changes.items()}
+
+
+def customer_nickname_revision() -> int:
+    with _nickname_lock:
+        return _nickname_revision
 
 
 def _load():
     global _logs
     data = load_data(FILENAME)
     _logs = {}
+    with _nickname_lock:
+        _nickname_changes.clear()
     for k, v in data.items():
-        _logs[k] = OperationLog(**v)
+        log = _logs[k] = OperationLog(**v)
+        _index_nickname_change(log)
 
 
 def _save(item_id: str = ""):
@@ -92,4 +133,5 @@ def create_log(data: OperationLogCreate, extra: dict = None) -> OperationLog:
                 setattr(log, key, value)
     _logs[log.id] = log
     _save(log.id)
+    _index_nickname_change(log)
     return log
