@@ -824,6 +824,19 @@ export default function PrincipalPage() {
     } catch { /* 存不上也不影响使用 */ }
   }, [query.rule, query.organization_id, query.date_from, query.date_to, ruleId])
   const listTab: PrincipalQuery["tab"] = query.tab === "overview" && overviewGroup === "deals" ? "orders" : query.tab
+  const { invite_view: invitationView, ...statisticsQuery } = query
+  const showingInitiatedInvites = invitationView === "initiated"
+  const inviteFacetItems = (data: PrincipalBreakdown | undefined, prefix: "traffic" | "identity") => {
+    const key = showingInitiatedInvites ? prefix : `booking_${prefix}` as const
+    const items = data?.invite_filters?.[key] ?? []
+    const known = new Set(items.map(item => item.key))
+    // 两组筛选叠加后可能没有交集。保留已选项，方便查看 0 条结果和逐项取消。
+    const selectedWithNoMatches = breakdownPicks.filter(pick => pickPrefix(pick) === prefix)
+      .map(pick => pick.slice(prefix.length + 1))
+      .filter(value => !known.has(value))
+      .map(value => ({ key: value, label: value, count: 0 }))
+    return [...items, ...selectedWithNoMatches]
+  }
   // 当前面板里有哪些可选项（换范围后用来丢掉已经不存在的勾选）
   const availablePicks = (data: PrincipalResult) => {
     const values = new Set<string>()
@@ -855,14 +868,18 @@ export default function PrincipalPage() {
     } else if (overviewGroup === "invite") {
       for (const item of data.breakdown?.invite_inviters ?? []) values.add(`inviter:${item.key}`)
       for (const item of data.breakdown?.booking_inviters ?? []) values.add(`inviter:${item.key}`)
-      for (const item of data.breakdown?.invite_traffic ?? data.breakdown?.traffic ?? []) values.add(`traffic:${item.key}`)
+      if (inviterScope && data.breakdown?.invite_filters) {
+        for (const item of inviteFacetItems(data.breakdown, "traffic")) values.add(`traffic:${item.key}`)
+        for (const item of inviteFacetItems(data.breakdown, "identity")) values.add(`identity:${item.key}`)
+      } else {
+        for (const item of data.breakdown?.invite_traffic ?? data.breakdown?.traffic ?? []) values.add(`traffic:${item.key}`)
+      }
     }
     return values
   }
-  // 汇总和明细共用后端筛选；引流人只影响汇总投影，不重复计算底层分析。
-  const serverPicks = breakdownPicks.filter(value => !value.startsWith("traffic:")
+  // 邀约视角的引流人参与分面统计，其他视角继续在汇总和明细阶段筛引流人。
+  const serverPicks = breakdownPicks.filter(value => (!value.startsWith("traffic:") || (overviewGroup === "invite" && inviterScope))
     && (overviewGroup !== "invite" || !value.startsWith("inviter:")))
-  const { invite_view: invitationView, ...statisticsQuery } = query
   const resultKey = JSON.stringify([statisticsQuery, scopeKey, listTab, overviewGroup, breakdownPicks, listView, sortBy, sortOrder])
   // 点「查询」时置 true：这一次请求要写进分析日志
   const logAnalysisRef = useRef(false)
@@ -1237,6 +1254,9 @@ export default function PrincipalPage() {
     }
     if (prefix === "teacher") return breakdown?.courses?.by_teacher.find(item => item.key === value)?.label ?? value
     if (prefix === "inviter") return [...(breakdown?.invite_inviters ?? []), ...(breakdown?.booking_inviters ?? [])].find(item => item.key === value)?.label ?? value
+    if (overviewGroup === "invite" && inviterScope && (prefix === "traffic" || prefix === "identity")) {
+      return inviteFacetItems(breakdown, prefix).find(item => item.key === value)?.label ?? value
+    }
     if (prefix === "traffic") return breakdown?.traffic?.find(item => item.key === value)?.label ?? value
     return value
   }
@@ -1414,7 +1434,25 @@ export default function PrincipalPage() {
         muted: item.key === "未配置",
       })),
     })
-    if (!personalScope || handlerScope || inviterScope) panelSelects.push({
+    if (inviterScope && breakdown?.invite_filters) {
+      panelSelects.push({
+        label: "引流人", prefix: "traffic", placeholder: "全部",
+        items: unassignedFirst(inviteFacetItems(breakdown, "traffic")).map(item => ({
+          value: `traffic:${item.key}`,
+          label: item.label,
+          text: `${initiatedView ? "发起邀约" : "预约到访"} ${item.count} 次`,
+          muted: item.key === "未配置",
+        })),
+      }, {
+        label: "会员身份", prefix: "identity", placeholder: "全部", multi: true,
+        items: unassignedFirst(inviteFacetItems(breakdown, "identity")).map(item => ({
+          value: `identity:${item.key}`,
+          label: item.label,
+          text: `${item.count} 人`,
+          muted: item.key === "未配置",
+        })),
+      })
+    } else if (!personalScope || handlerScope || inviterScope) panelSelects.push({
       label: "引流人", prefix: "traffic", placeholder: "全部",
       items: (breakdown?.invite_traffic ?? breakdown?.traffic ?? []).filter(item => !(handlerScope || inviterScope)
         || (initiatedView ? item.initiated_count : item.invite_count)).map(item => ({
@@ -1480,7 +1518,6 @@ export default function PrincipalPage() {
     people: visitMetric("invited_count").people, times: visitMetric("invited_count").times,
     cancel_people: visitMetric("cancel_count").people, cancel_times: visitMetric("cancel_count").times,
   }
-  const showingInitiatedInvites = invitationView === "initiated"
   const ageTotals = hasCurrentResult ? result?.customer_age ?? (legacyAge?.key === resultKey ? legacyAge.ages : undefined) : undefined
   const inviteAge = showingInitiatedInvites ? ageTotals?.initiated : ageTotals?.booking
   const participationAge = ageTotals?.participation
@@ -1638,13 +1675,13 @@ export default function PrincipalPage() {
             : column),
     ...(inviteArriveView === "date" ? [{ key: "status_label", label: "预约状态", width: "w-[88px]", sortField: "status_label" }] : []),
   ]
-  // 当前生效的筛选（课程数 / 成交量）：显示在列表标题右边，逐个可取消
+  // 当前生效的筛选显示在列表标题右边，逐个可取消。
   const activeFilterChips = useMemo(() => {
     if (showTrafficList) return []
     const chips: { key: string; label: string; clear: () => void }[] = []
     for (const pick of breakdownPicks) {
       const prefix = pickPrefix(pick)
-      if (!["deals", "subtype", "buy", "type", "course", "teacher", "inviter", "traffic"].includes(prefix)) continue
+      if (!["deals", "subtype", "buy", "type", "course", "teacher", "inviter", "traffic", "identity"].includes(prefix)) continue
       chips.push({ key: pick, label: pickLabel(pick), clear: () => clearPick(prefix, pick.slice(prefix.length + 1)) })
     }
     if (overviewGroup === "courses" && query.course_deal) {
@@ -1656,7 +1693,7 @@ export default function PrincipalPage() {
     }
     return chips
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [breakdownPicks, breakdown, overviewGroup, query.course_deal, showTrafficList])
+  }, [breakdownPicks, breakdown, overviewGroup, invitationView, inviterScope, query.course_deal, showTrafficList])
   // 参与者视图单独一套列宽（课程名 +40px、人员类型 -60px）
   const participantTableView = (query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses"))
     && query.course_view === "participant"

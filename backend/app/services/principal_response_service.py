@@ -89,7 +89,7 @@ def _arrival_date_groups(customers: list[dict]) -> list[dict]:
 
 def detail_page(breakdown: dict, query) -> dict:
     if query.overview_detail == "invite_records":
-        rows = invite_record_rows(breakdown, query, query.detail_picks)
+        rows = invite_record_rows(breakdown, query, query.detail_picks or query.breakdown)
     elif query.overview_detail == "participation":
         rows = _participation_rows(breakdown, query)
     elif query.overview_detail == "traffic":

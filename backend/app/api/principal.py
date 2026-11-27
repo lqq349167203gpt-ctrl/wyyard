@@ -239,7 +239,9 @@ def export(data: PrincipalQuery, request: Request):
                                       "tab": "orders" if export_group == "deals" else data.tab})
     data = _resolve_legacy_mobile_scope(data, request)
     analysis_query = data
-    if data.export_view in {"invite_records", "invite_arrivals", "invite_initiated"}:
+    if data.export_view == "invite_records" and data.person_view == "inviter":
+        analysis_query = data.model_copy(update={"breakdown": data.detail_picks or data.breakdown})
+    elif data.export_view in {"invite_records", "invite_arrivals", "invite_initiated"}:
         analysis_query = data.model_copy(update={"breakdown": [
             pick for pick in data.breakdown if not pick.startswith(("inviter:", "traffic:"))
         ]})

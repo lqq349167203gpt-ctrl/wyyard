@@ -110,7 +110,7 @@ class PrincipalQuery(StrictBaseModel):
     status: Literal["", "converted", "unconverted", "observing"] = ""
     # 经营概况展开面板里勾选的二级项目（如 deals:membership / type:沙龙活动 / course:读书会），
     # 只用来筛下面的明细列表，不影响卡片与二级拆分本身的口径
-    breakdown: list[str] = Field(default_factory=list, max_length=16)
+    breakdown: list[str] = Field(default_factory=list)
     # 只看某个客户的记录（列表里点「成交笔数」时用来取这个客户的全部成交）
     customer_id: str = Field(default="", max_length=64)
     # 引流客户导出：ID 仅用于收窄已授权结果及保持页面顺序，不作为数据来源。
@@ -125,7 +125,7 @@ class PrincipalQuery(StrictBaseModel):
     compact_overview: bool = False
     overview_detail: Literal["", "traffic", "invite_arrivals", "invite_initiated", "invite_records", "participation"] = ""
     overview_detail_key: str = Field(default="", max_length=80)
-    detail_picks: list[str] = Field(default_factory=list, max_length=16)
+    detail_picks: list[str] = Field(default_factory=list)
     detail_quick_filter: str = Field(default="", max_length=80)
     detail_sort_by: str = Field(default="", max_length=40)
     detail_sort_order: Literal["asc", "desc"] = "asc"
@@ -171,4 +171,9 @@ class PrincipalQuery(StrictBaseModel):
             raise ValueError("开始日期不能晚于结束日期")
         if self.overview_detail and (self.tab != "overview" or self.mobile_group):
             raise ValueError("按需明细仅用于经营概况，请勿混用小程序列表参数")
+        # 邀约视角的会员身份可全选，其他二级筛选继续沿用原有数量限制。
+        allow_identity_multi = self.person_view == "inviter" and self.tab == "overview" and not self.mobile_group
+        for picks in (self.breakdown, self.detail_picks):
+            if sum(not allow_identity_multi or not pick.startswith("identity:") for pick in picks) > 16:
+                raise ValueError("统计筛选项不能超过 16 项")
         return self

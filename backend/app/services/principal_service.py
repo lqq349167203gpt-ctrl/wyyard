@@ -1583,6 +1583,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             entry = {
                 "id": customer.id,
                 "name": customer.nickname or customer.name or "未命名",
+                "referrers": referrers,
                 "referral_date": valid_day(getattr(customer, "referral_date", "")),
                 **({"handoff_date": handled_dates.get(customer.id, "")} if handler_view else {}),
                 "deals": sum(counts.values()),
@@ -1744,24 +1745,25 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             # 配置顺序就是升单顺序；客户归到当前达到的最高一档，避免一人同时落入多个档位。
             return level_keys if upsell_config_service.rules_configured() else level_keys[-1:]
 
+        selected_upsell = {pick.partition(":")[2] for pick in picks if pick.startswith("upsell:")}
+        selected_identities = {pick.partition(":")[2] for pick in picks if pick.startswith("identity:")}
+        customer_picks = [pick.partition(":") for pick in picks
+                          if pick.startswith(("traffic:", "source:", "tag:", "card_status:", "inviter:"))]
+
         def matched(entry, exclude_prefix: str) -> bool:
-            selected_upsell = {
-                pick.partition(":")[2] for pick in picks if pick.startswith("upsell:")
-            }
             if exclude_prefix != "upsell" and selected_upsell:
                 if not selected_upsell.intersection(upsell_situations(entry)):
                     return False
-            for pick in picks:
-                prefix, _, value = pick.partition(":")
-                if prefix == exclude_prefix or prefix not in ("traffic", "stage", "source", "tag", "identity", "card_status", "inviter"):
+            if exclude_prefix != "identity" and selected_identities and entry["identity"] not in selected_identities:
+                return False
+            for prefix, _, value in customer_picks:
+                if prefix == exclude_prefix:
                     continue
-                if prefix == "traffic" and entry["referrer"] != value:
+                if prefix == "traffic" and value not in entry["referrers"]:
                     return False
                 if prefix == "source" and entry["traffic_source"] != value:
                     return False
                 if prefix == "tag" and value not in entry["tags"]:
-                    return False
-                if prefix == "identity" and (entry["identity"] or "") != value:
                     return False
                 if prefix == "card_status" and entry.get("card_status", "") != value:
                     return False
@@ -1784,6 +1786,16 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             return [{"key": name, "label": name, "count": count} for name, count in counter.most_common()]
 
         entry_by_id = {entry.get("id", ""): entry for entry in traffic_entries if entry.get("id")}
+        initiated_referrers, booking_referrers = Counter(), Counter()
+        initiated_identities, booking_identities = defaultdict(set), defaultdict(set)
+
+        def collect_invite_facets(entry, count, referrer_counts, identity_customers):
+            if matched(entry, "traffic"):
+                for referrer in entry["referrers"]:
+                    referrer_counts[referrer] += count
+            if matched(entry, "identity"):
+                identity_customers[entry["identity"]].add(entry["id"])
+
         initiated_visits = personal_invited_visits if legacy_person else basic_visits
         inviter_records: dict[str, list[dict]] = defaultdict(list)
         for visit in initiated_visits:
@@ -1798,9 +1810,11 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             if entry is None and legacy_person:
                 customer = directory.get(customer_id)
                 if customer is not None:
+                    referrers = _statistic_referrers(customer, referral_aliases)
                     entry = {
                         "name": customer.nickname or customer.name or "未命名",
-                        "referrer": "、".join(_statistic_referrers(customer, referral_aliases)),
+                        "referrer": "、".join(referrers),
+                        "referrers": referrers or [UNASSIGNED_REFERRER],
                         "referrer_handler": getattr(customer, "referrer_handler", "") or "",
                         "identity": getattr(customer, "member_type", "") or "未配置",
                         "card_status": getattr(customer, "card_status", ""),
@@ -1810,7 +1824,11 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                         "tags": [tag["name"] for tag in visible_tags.get(customer_id, []) if tag.get("name")],
                         **_profile_field_values(customer, allowed_profile_fields),
                     }
-            if not entry or not matched(entry, "inviter"):
+            if not entry:
+                continue
+            if inviter_view:
+                collect_invite_facets(entry, 1, initiated_referrers, initiated_identities)
+            if not matched(entry, "inviter"):
                 continue
             if getattr(visit, "cancelled", False):
                 status, status_label = "cancelled", "已取消"
@@ -1828,8 +1846,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                 "customer": entry.get("name", "") or "未命名客户",
                 "name": entry.get("name", "") or "未命名客户",
                 "identity": entry.get("identity", "") or "未配置", "card_status": entry.get("card_status", ""), "card_status_tone": entry.get("card_status_tone", "neutral"),
-                "referrer": "、".join(_statistic_referrers(directory[customer_id], referral_aliases)) or UNASSIGNED_REFERRER
-                if all_referrers else entry.get("referrer", ""),
+                "referrer": "、".join(entry["referrers"]) if all_referrers else entry.get("referrer", ""),
                 "referrer_handler": entry.get("referrer_handler", ""),
                 "follow_up_status": entry.get("follow_up_status", ""),
                 "traffic_source": entry.get("traffic_source", ""),
@@ -1854,16 +1871,32 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             if matched(entry, "traffic"):
                 traffic_by_referrer[entry["referrer"]].append(entry)
 
+        def booking_times(entry: dict) -> int:
+            return entry["cancel_count"] + entry["no_show_count"] + entry["arrive_count"]
+
         def _visit_totals(entries: list[dict]) -> tuple[int, int]:
             """一批客户的发起人次、邀约到店人次（取消+未到+已到）。"""
             initiated = sum(item.get("initiated_count", 0) for item in entries)
-            invited = sum(
-                (item.get("cancel_count") or 0)
-                + (item.get("no_show_count") or 0)
-                + (item.get("arrive_count") or 0)
-                for item in entries
-            )
+            invited = sum(booking_times(item) for item in entries)
             return initiated, invited
+
+        if inviter_view:
+            for entry in entry_by_id.values():
+                if booking_count := booking_times(entry):
+                    collect_invite_facets(entry, booking_count, booking_referrers, booking_identities)
+
+            def invite_options(counts):
+                return [{"key": name, "label": name, "count": count}
+                        for name, count in sorted(counts.items(), key=lambda item: (
+                            item[0] != UNASSIGNED_REFERRER, -item[1], item[0],
+                        ))]
+
+            breakdown["invite_filters"] = {
+                "traffic": invite_options(initiated_referrers),
+                "booking_traffic": invite_options(booking_referrers),
+                "identity": invite_options({name: len(ids) for name, ids in initiated_identities.items()}),
+                "booking_identity": invite_options({name: len(ids) for name, ids in booking_identities.items()}),
+            }
 
         breakdown["traffic"] = []
         breakdown["invite_traffic"] = []

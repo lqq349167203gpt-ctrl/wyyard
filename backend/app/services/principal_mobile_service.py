@@ -119,10 +119,10 @@ def _booking_customers(breakdown: dict, picks: list[str]) -> list[dict]:
 def _initiator_groups(breakdown: dict, picks: list[str]) -> list[dict]:
     inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
     groups = [group for group in (breakdown.get("invite_inviters") or []) if not inviters or group["key"] in inviters]
-    referrers = [pick for pick in picks if pick.startswith("traffic:")]
-    if not referrers:
+    customer_picks = [pick for pick in picks if pick.startswith(("traffic:", "identity:"))]
+    if not customer_picks:
         return groups
-    customer_ids = {row["id"] for row in selected_customers(breakdown, referrers, source="invite_traffic")}
+    customer_ids = {row["id"] for row in selected_customers(breakdown, customer_picks, source="invite_traffic")}
     matched = []
     for group in groups:
         records = [record for record in (group.get("records") or []) if record.get("customer_id") in customer_ids]

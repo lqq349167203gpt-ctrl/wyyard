@@ -260,6 +260,12 @@ export interface PrincipalBreakdown {
   }
   traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
   invite_traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
+  invite_filters?: {
+    traffic?: PrincipalBreakdownItem[]
+    booking_traffic?: PrincipalBreakdownItem[]
+    identity?: PrincipalBreakdownItem[]
+    booking_identity?: PrincipalBreakdownItem[]
+  }
   booking_inviters?: PrincipalBreakdownItem[]
   /** 升单配置大类，顺序与配置页一致 */
   traffic_upsell_levels?: PrincipalBreakdownItem[]

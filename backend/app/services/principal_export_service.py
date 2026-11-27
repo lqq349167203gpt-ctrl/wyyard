@@ -81,7 +81,8 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
                            ("source", "流量来源"), ("tag", "客户标签")):
             options(label, filters.get(key))
     elif group == "invite":
-        metrics = overview_metrics(breakdown, query.breakdown)
+        picks = query.detail_picks or query.breakdown
+        metrics = overview_metrics(breakdown, picks)
         if query.export_view == "invite_records" and query.invite_view == "arrive":
             booking = metrics["booking"]
             add("总数", "本期预约人数", booking["people"], "人")
@@ -99,13 +100,26 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
         if query.export_view != "invite_records":
             for key, label in (("cancel_count", "取消"), ("no_show_count", "未到店"), ("arrive_count", "已到店")):
                 add("到店状态", label, metrics["invite"][key]["times"], "次")
+        invite_filters = breakdown.get("invite_filters")
         if query.export_view == "invite_records" and query.invite_view == "arrive":
-            options("邀约人 · 预约", breakdown.get("booking_inviters"), "次")
+            inviters = breakdown.get("booking_inviters") or []
+            if invite_filters:
+                # 邀约视角只含所选本人，导出也使用筛选后的预约次数。
+                inviters = [{**item, "count": metrics["booking"]["times"]} for item in inviters]
+            options("邀约人 · 预约", inviters, "次")
         else:
             for item in breakdown.get("invite_inviters") or []:
                 add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
-        for item in breakdown.get("invite_traffic", breakdown.get("traffic", [])):
-            add("引流人 · 预约到访", item["label"], item.get("invite_count"), "次")
+        if query.export_view == "invite_records" and invite_filters:
+            booking_view = query.invite_view == "arrive"
+            traffic_label = "引流人 · 预约到访" if booking_view else "引流人 · 发起邀约"
+            for prefix, label, unit in (("traffic", traffic_label, "次"), ("identity", "会员身份", "人")):
+                selected = {pick.partition(":")[2] for pick in picks if pick.startswith(f"{prefix}:")}
+                items = invite_filters.get(f"booking_{prefix}" if booking_view else prefix, [])
+                options(label, [item for item in items if not selected or item["key"] in selected], unit)
+        else:
+            for item in breakdown.get("invite_traffic", breakdown.get("traffic", [])):
+                add("引流人 · 预约到访", item["label"], item.get("invite_count"), "次")
     elif group == "deals":
         add("总数", "成交量", scope.get("成交量", summary.get("交易笔数")), "笔")
         add("总数", "总成交人数", scope.get("成交人数", summary.get("成交人数")), "人")
