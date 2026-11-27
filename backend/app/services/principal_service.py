@@ -15,6 +15,7 @@ from app.services import (
     customer_access_service,
     customer_service,
     customer_tag_service,
+    member_identity_service,
     membership_card_service,
     operation_log_service,
     organization_service,
@@ -1750,14 +1751,14 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         customer_picks = [pick.partition(":") for pick in picks
                           if pick.startswith(("traffic:", "source:", "tag:", "card_status:", "inviter:"))]
 
-        def matched(entry, exclude_prefix: str) -> bool:
-            if exclude_prefix != "upsell" and selected_upsell:
+        def matched(entry, *excluded_prefixes: str) -> bool:
+            if "upsell" not in excluded_prefixes and selected_upsell:
                 if not selected_upsell.intersection(upsell_situations(entry)):
                     return False
-            if exclude_prefix != "identity" and selected_identities and entry["identity"] not in selected_identities:
+            if "identity" not in excluded_prefixes and selected_identities and entry["identity"] not in selected_identities:
                 return False
             for prefix, _, value in customer_picks:
-                if prefix == exclude_prefix:
+                if prefix in excluded_prefixes:
                     continue
                 if prefix == "traffic" and value not in entry["referrers"]:
                     return False
@@ -1788,12 +1789,14 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
         entry_by_id = {entry.get("id", ""): entry for entry in traffic_entries if entry.get("id")}
         initiated_referrers, booking_referrers = Counter(), Counter()
         initiated_identities, booking_identities = defaultdict(set), defaultdict(set)
+        invite_facets = query.supports_invite_identity_filters
+        selected_inviters = {value for prefix, _, value in customer_picks if prefix == "inviter"}
 
         def collect_invite_facets(entry, count, referrer_counts, identity_customers):
-            if matched(entry, "traffic"):
+            if matched(entry, "traffic", "inviter"):
                 for referrer in entry["referrers"]:
                     referrer_counts[referrer] += count
-            if matched(entry, "identity"):
+            if matched(entry, "identity", "inviter"):
                 identity_customers[entry["identity"]].add(entry["id"])
 
         initiated_visits = personal_invited_visits if legacy_person else basic_visits
@@ -1826,7 +1829,7 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
                     }
             if not entry:
                 continue
-            if inviter_view:
+            if invite_facets and (not selected_inviters or inviter in selected_inviters):
                 collect_invite_facets(entry, 1, initiated_referrers, initiated_identities)
             if not matched(entry, "inviter"):
                 continue
@@ -1867,8 +1870,10 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
 
         # 下拉选项之间互相影响：统计某一维时，用「其他维」筛过的客户来算
         traffic_by_referrer = defaultdict(list)
+        # 邀约人按单条记录匹配，客户的预约人集合不能用于限制发起邀约。
+        excluded = ("traffic", "inviter") if invite_facets else ("traffic",)
         for entry in traffic_entries:
-            if matched(entry, "traffic"):
+            if matched(entry, *excluded):
                 traffic_by_referrer[entry["referrer"]].append(entry)
 
         def booking_times(entry: dict) -> int:
@@ -1880,22 +1885,35 @@ def analyze(request, query: PrincipalQuery, *, export=False, defer_participant_f
             invited = sum(booking_times(item) for item in entries)
             return initiated, invited
 
-        if inviter_view:
+        if invite_facets:
             for entry in entry_by_id.values():
-                if booking_count := booking_times(entry):
+                booking_count = booking_times(entry)
+                if selected_inviters:
+                    booking_count = sum((record["arrive_inviter"] or "未配置") in selected_inviters
+                                        for record in entry["invite_visits"])
+                if booking_count:
                     collect_invite_facets(entry, booking_count, booking_referrers, booking_identities)
 
-            def invite_options(counts):
-                return [{"key": name, "label": name, "count": count}
-                        for name, count in sorted(counts.items(), key=lambda item: (
-                            item[0] != UNASSIGNED_REFERRER, -item[1], item[0],
-                        ))]
+            # 与客户信息页一致，按会员身份配置顺序反向展示。
+            identity_order = list(dict.fromkeys(identity.name for identity in reversed(member_identity_service.list_identities())))
+            identity_ranks = {name: rank for rank, name in enumerate(identity_order)}
 
+            def referrer_facet_options(counts):
+                names = sorted(counts, key=lambda name: (name != UNASSIGNED_REFERRER, -counts[name], name))
+                return [{"key": name, "label": name, "count": counts[name]} for name in names]
+
+            def identity_options(customers_by_identity):
+                names = sorted(customers_by_identity, key=lambda name: (
+                    name == "未配置", identity_ranks.get(name, len(identity_ranks)), _collate(name),
+                ))
+                return [{"key": name, "label": name, "count": len(customers_by_identity[name])} for name in names]
+
+            breakdown["identity_order"] = identity_order
             breakdown["invite_filters"] = {
-                "traffic": invite_options(initiated_referrers),
-                "booking_traffic": invite_options(booking_referrers),
-                "identity": invite_options({name: len(ids) for name, ids in initiated_identities.items()}),
-                "booking_identity": invite_options({name: len(ids) for name, ids in booking_identities.items()}),
+                "traffic": referrer_facet_options(initiated_referrers),
+                "booking_traffic": referrer_facet_options(booking_referrers),
+                "identity": identity_options(initiated_identities),
+                "booking_identity": identity_options(booking_identities),
             }
 
         breakdown["traffic"] = []

@@ -375,6 +375,9 @@ def test_pc_person_view_is_isolated_in_cache_paginated_and_exported(personal_dat
 def test_inviter_facets_metrics_pages_and_export_follow_the_same_picks(personal_data, monkeypatch, client):
     _, people, _ = personal_data
     monkeypatch.setattr(principal_query_cache, "_entries", OrderedDict())
+    monkeypatch.setattr(service.member_identity_service, "list_identities", lambda: [
+        NS(name="已取消"), NS(name="398卡"), NS(name="未到店"),
+    ])
     people["new"].referrers = ["引流甲", "引流乙"]
     people["new"].member_type = "398卡"
     people["old"].member_type = "未到店"
@@ -419,7 +422,8 @@ def test_inviter_facets_metrics_pages_and_export_follow_the_same_picks(personal_
     assert counts(unfiltered, "booking_traffic") == {"未配置": 1, "引流甲": 4, "引流乙": 3}
     assert counts(unfiltered, "identity")["未配置"] == 1
     assert counts(unfiltered, "booking_identity")["未配置"] == 2
-    assert all(items[0]["key"] == "未配置" for items in unfiltered["breakdown"]["invite_filters"].values())
+    assert list(counts(unfiltered, "traffic"))[0] == list(counts(unfiltered, "booking_traffic"))[0] == "未配置"
+    assert list(counts(unfiltered, "identity")) == list(counts(unfiltered, "booking_identity")) == ["未到店", "398卡", "已取消", "未配置"]
     alpha = post("query?customer_age=invite", breakdown=["traffic:引流甲"])
     assert alpha["overview_metrics"]["initiated_times"] == 5
     assert alpha["overview_metrics"]["booking"]["times"] == 4
@@ -461,9 +465,59 @@ def test_inviter_facets_metrics_pages_and_export_follow_the_same_picks(personal_
         assert set(identity_summary.splitlines()) == {"398卡 1 人", "未到店 1 人"}
 
 
-def test_pc_inviter_can_select_more_than_sixteen_membership_identities():
+@pytest.mark.parametrize("person_view", [None, "handler"])
+def test_organization_and_handler_invite_identity_filters_follow_config_and_inviter(personal_data, monkeypatch, client, person_view):
+    _, people, _ = personal_data
+    monkeypatch.setattr(principal_query_cache, "_entries", OrderedDict())
+    people["old"].member_type = "未到店"
+    people["new"].member_type = "398卡"
+    people["other"].referrer = "引流甲"
+    for cid in ("old", "new", "other"):
+        people[cid].referrer_handler = "引流甲"
+    monkeypatch.setattr(service.member_identity_service, "list_identities", lambda: [NS(name="398卡"), NS(name="未到店")])
+    visits = [
+        NS(id="cross-month", customer_id="old", created_at="2026-01-20", visit_date="2026-02-01", referrer_handler="邀约丙"),
+        NS(id="a-visit", customer_id="new", created_at="2026-01-20", visit_date="2026-01-21", referrer_handler="邀约丙"),
+        NS(id="b-visit", customer_id="new", created_at="2026-01-18", visit_date="2026-01-19", referrer_handler="邀约丁"),
+        NS(id="other", customer_id="other", created_at="2026-01-17", visit_date="2026-01-18", referrer_handler="邀约丙", cancelled=True),
+    ]
+    monkeypatch.setattr(service.visit_service, "list_basic_visits", lambda ids: [visit for visit in visits if visit.customer_id in ids])
+    monkeypatch.setattr(api, "audit", lambda *_a, **_k: None)
+    monkeypatch.setattr(api, "_xlsx_response", lambda _sheet, headers, rows, _filename, **kwargs: {
+        "rows": [dict(zip(headers, row)) for row in rows], "summary": kwargs["summary_rows"],
+    })
+    criteria = {"compact_overview": True, "date_from": "2026-01-01", "date_to": "2026-01-31"}
+    if person_view:
+        criteria.update(scope_type="person", referrer_id="a", person_view=person_view)
+
+    def post(endpoint, **updates):
+        response = client.post(f"/api/principal/{endpoint}", json={**criteria, **updates})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    picks = ["inviter:邀约丙", "identity:398卡", "identity:未到店"]
+    response = post("query?customer_age=invite", breakdown=picks, detail_picks=picks)
+    facets = response["breakdown"]["invite_filters"]
+    assert [item["key"] for item in facets["identity"]] == ["未到店", "398卡", "未配置"]
+    assert [(item["key"], item["count"]) for item in facets["booking_identity"]] == [("398卡", 1), ("未配置", 1)]
+    assert response["overview_metrics"]["initiated_times"] == 2
+    assert response["overview_metrics"]["booking"]["times"] == 1
+    assert response["customer_age"]["booking"]["times"]["new"] == 1
+
+    for view, expected in (("initiated", {"cross-month", "a-visit"}), ("arrive", {"a-visit"})):
+        detail = post("query", overview_detail="invite_records", invite_view=view, arrival_view="date", detail_picks=picks)
+        assert {item["id"] for item in detail["overview_detail"]["items"]} == expected
+        exported = post("export", export_view="invite_records", invite_view=view, arrival_view="date",
+                        detail_picks=picks, export_columns=["name", "identity"])
+        assert len(exported["rows"]) == len(expected)
+        assert all("邀约丁" not in row[1] for row in exported["summary"] if row[0].startswith("邀约人"))
+
+
+def test_pc_invite_filters_can_select_more_than_sixteen_membership_identities():
     picks = ["traffic:引流甲", *(f"identity:身份{i}" for i in range(17))]
-    assert query(person_view="inviter", breakdown=picks, detail_picks=picks).detail_picks == picks
+    for view in ("handler", "inviter"):
+        assert query(person_view=view, breakdown=picks, detail_picks=picks).detail_picks == picks
+    assert PrincipalQuery(breakdown=picks, detail_picks=picks).detail_picks == picks
     with pytest.raises(ValidationError):
         query(person_view="referral", breakdown=picks)
 

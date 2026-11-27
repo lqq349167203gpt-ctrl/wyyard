@@ -144,6 +144,12 @@ class PrincipalQuery(StrictBaseModel):
     mobile_quick_filter: str = Field(default="", max_length=80)
     mobile_detail_key: str = Field(default="", max_length=120)
 
+    @property
+    def supports_invite_identity_filters(self) -> bool:
+        return self.tab == "overview" and not self.mobile_group and (
+            self.scope_type == "organization" or self.person_view in {"handler", "inviter"}
+        )
+
     @field_validator("breakdown", "detail_picks")
     @classmethod
     def normalize_activity_picks(cls, values: list[str]) -> list[str]:
@@ -171,8 +177,8 @@ class PrincipalQuery(StrictBaseModel):
             raise ValueError("开始日期不能晚于结束日期")
         if self.overview_detail and (self.tab != "overview" or self.mobile_group):
             raise ValueError("按需明细仅用于经营概况，请勿混用小程序列表参数")
-        # 邀约视角的会员身份可全选，其他二级筛选继续沿用原有数量限制。
-        allow_identity_multi = self.person_view == "inviter" and self.tab == "overview" and not self.mobile_group
+        # 邀约明细的会员身份可全选，其他二级筛选继续沿用原有数量限制。
+        allow_identity_multi = self.supports_invite_identity_filters
         for picks in (self.breakdown, self.detail_picks):
             if sum(not allow_identity_multi or not pick.startswith("identity:") for pick in picks) > 16:
                 raise ValueError("统计筛选项不能超过 16 项")

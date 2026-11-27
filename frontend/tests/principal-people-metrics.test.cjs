@@ -115,7 +115,7 @@ test('承接人数显示交接后的成交和七项漏斗，邀约视角没有�
   assert.equal(metrics('courses').overviewCards.find(card => card.id === 'courses').title, '开课数据')
 })
 
-test('邀约视角按子视图显示筛选计数，保留零交集的选择并逐项取消', () => {
+test('组织、承接与邀约视角按配置顺序显示多选身份，并保留零交集的选择', () => {
   const slices = [
     ['  const { invite_view: invitationView, ...statisticsQuery }', '  const resultKey ='],
     ['  /** 「未配置」固定排在下拉第一位 */', '  if (overviewGroup === "traffic") {\n    if (!personalScope || handlerScope)'],
@@ -124,18 +124,20 @@ test('邀约视角按子视图显示筛选计数，保留零交集的选择并�
   ].map(([from, to]) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from))))
 
   const option = (key, count) => ({ key, label: key, count })
-  const breakdown = { invite_filters: {
+  const breakdown = { identity_order: ['未到店', '398卡'], invite_filters: {
     traffic: [option('引流甲', 4), option('未配置', 1)],
     booking_traffic: [option('引流甲', 3)],
-    identity: [option('398卡', 2)],
-    booking_identity: [option('398卡', 1)],
+    identity: [option('未配置', 3), option('398卡', 2)],
+    booking_identity: [option('398卡', 1), option('未配置', 3)],
   } }
   const picks = ['traffic:引流甲', 'identity:398卡', 'identity:未到店']
 
-  for (const inviteView of ['initiated', 'arrive']) {
+  const cases = ['organization', 'handler', 'inviter'].flatMap(scope => ['initiated', 'arrive'].map(inviteView => [scope, inviteView]))
+  for (const [scope, inviteView] of cases) {
     const context = {
       query: { invite_view: inviteView }, overviewGroup: 'invite', breakdown,
-      personalScope: true, inviterScope: true, handlerScope: false, supportsPersonViews: true, showTrafficList: false,
+      personalScope: scope !== 'organization', inviterScope: scope === 'inviter', handlerScope: scope === 'handler',
+      inviteIdentityScope: true, supportsPersonViews: true, showTrafficList: false,
       panelSelects: [], breakdownPicks: picks, pickPrefix: pick => pick.split(':')[0],
       useMemo: callback => callback(), childPrefixes: () => [], setTrafficPage() {},
       setBreakdownPicks(update) { context.remaining = update(picks) },
@@ -143,11 +145,13 @@ test('邀约视角按子视图显示筛选计数，保留零交集的选择并�
     vm.runInNewContext(ts.transpileModule(slices.join('\n') + '\nglobalThis.output = { availablePicks, serverPicks, activeFilterChips }', {
       compilerOptions: { target: ts.ScriptTarget.ES2022 },
     }).outputText, context)
-    const [traffic, identity] = context.panelSelects
+    const traffic = context.panelSelects.find(group => group.prefix === 'traffic')
+    const identity = context.panelSelects.find(group => group.prefix === 'identity')
     assert.deepEqual([traffic.prefix, identity.prefix, identity.multi], ['traffic', 'identity', true])
     assert.equal(traffic.items.find(item => item.label === '引流甲').text, inviteView === 'initiated' ? '发起邀约 4 次' : '预约到访 3 次')
     if (inviteView === 'initiated') assert.equal(traffic.items[0].label, '未配置')
     assert.equal(identity.items.find(item => item.label === '未到店').text, '0 人')
+    assert.deepEqual(Array.from(identity.items, item => item.label), ['未到店', '398卡', '未配置'])
     assert.deepEqual(Array.from(context.output.serverPicks), picks)
     assert.ok(picks.every(pick => context.output.availablePicks({ breakdown }).has(pick)))
     assert.deepEqual(Array.from(context.output.activeFilterChips, chip => chip.label), ['引流甲', '398卡', '未到店'])

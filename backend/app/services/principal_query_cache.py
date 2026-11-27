@@ -50,7 +50,11 @@ def query_result(request, query, *, first_traffic_page=False, customer_age=""):
         analysis_query = query.model_copy(update={"breakdown": [
             pick for pick in query.breakdown if not pick.startswith(("inviter:", "traffic:"))
         ]})
-    elif not query.mobile_group and query.tab == "overview" and query.person_view == "inviter" and query.detail_picks:
+    elif query.supports_invite_identity_filters and query.detail_picks and (
+        query.person_view == "inviter"
+        or ((query.overview_detail == "invite_records" or customer_age == "invite")
+            and any(pick.startswith("identity:") for pick in query.detail_picks))
+    ):
         analysis_query = query.model_copy(update={"breakdown": query.detail_picks})
     criteria = analysis_query.model_dump(mode="json", exclude={
         "page", "page_size", "log_analysis", "compact_overview", "overview_detail", "overview_detail_key",

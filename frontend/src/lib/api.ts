@@ -260,6 +260,7 @@ export interface PrincipalBreakdown {
   }
   traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
   invite_traffic?: Array<PrincipalBreakdownItem & { customers?: PrincipalBreakdownCustomer[] }>
+  identity_order?: string[]
   invite_filters?: {
     traffic?: PrincipalBreakdownItem[]
     booking_traffic?: PrincipalBreakdownItem[]

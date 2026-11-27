@@ -1,9 +1,11 @@
 """数据统计导出汇总：复用页面统计，不接受客户端传入数量。"""
 
+from collections import Counter
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from app.services.principal_mobile_service import overview_metrics
+from app.services.principal_response_service import invite_record_rows
 
 
 def export_group(query) -> str:
@@ -104,12 +106,15 @@ def summary_rows(result: dict, query, group: str) -> list[list]:
         if query.export_view == "invite_records" and query.invite_view == "arrive":
             inviters = breakdown.get("booking_inviters") or []
             if invite_filters:
-                # 邀约视角只含所选本人，导出也使用筛选后的预约次数。
-                inviters = [{**item, "count": metrics["booking"]["times"]} for item in inviters]
+                records = invite_record_rows(breakdown, query.model_copy(update={"arrival_view": "date"}), picks)
+                counts = Counter(record.get("arrive_inviter") or "未配置" for record in records)
+                inviters = [{"key": name, "label": name, "count": count} for name, count in counts.most_common()]
             options("邀约人 · 预约", inviters, "次")
         else:
+            selected_inviters = {pick.partition(":")[2] for pick in picks if pick.startswith("inviter:")}
             for item in breakdown.get("invite_inviters") or []:
-                add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
+                if not selected_inviters or item["key"] in selected_inviters:
+                    add("邀约人 · 发起邀约", item["label"], item.get("initiated_count"), "次")
         if query.export_view == "invite_records" and invite_filters:
             booking_view = query.invite_view == "arrive"
             traffic_label = "引流人 · 预约到访" if booking_view else "引流人 · 发起邀约"

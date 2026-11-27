@@ -655,7 +655,6 @@ export default function PrincipalPage() {
   }))
   const [result, setResult] = useState<PreviewPrincipalResult | null>(null)
   const [overviewScopeType, setOverviewScopeType] = useState<"organization" | "person">("organization")
-  const [overviewOrganizationId, setOverviewOrganizationId] = useState<string>()
   const [preferredPersonId, setSelectedReferrerId] = useState("")
   const [personView, setPersonView] = useState<NonNullable<PrincipalQuery["person_view"]>>("referral")
   const scopeTypes = metadata?.scope_types ?? ["organization", "person"]
@@ -664,6 +663,7 @@ export default function PrincipalPage() {
   const supportsPersonViews = metadata?.people !== undefined
   const handlerScope = personalScope && supportsPersonViews && personView === "handler"
   const inviterScope = personalScope && supportsPersonViews && personView === "inviter"
+  const inviteIdentityScope = !personalScope || handlerScope || inviterScope
   const personalOptions = metadata?.people ?? metadata?.referrers ?? []
   const selectedPerson = personalOptions.find(item => item.id === preferredPersonId) ?? personalOptions[0]
   const selectedReferrerId = selectedPerson?.id ?? ""
@@ -685,17 +685,11 @@ export default function PrincipalPage() {
     return load.result
   }
   const teaOrganization = defaultOrganization(metadata?.organizations ?? [])
-  const overviewOrganizations = metadata?.organizations ?? []
-  const selectedOverviewOrganization = overviewOrganizations.find(item => item.id === overviewOrganizationId)
-    ?? (overviewOrganizationId === "" ? undefined : teaOrganization ?? overviewOrganizations[0])
-  const organizationId = query.tab === "overview" ? selectedOverviewOrganization?.id ?? "" : query.organization_id
-  const allOrganizations = query.tab === "overview" && !personalScope && overviewOrganizationId === ""
-  const organizationSettings = metadata?.organization_referrer_settings?.[organizationId]
-  const organizationReferralHint = selectedOverviewOrganization
-    ? `${organizationSettings?.referrer_mode === "selected" ? "按指定引流人统计" : organizationSettings?.referrer_mode === "all" ? "按所有引流人统计" : "按组织成员统计"}（${organizationSettings?.include_unassigned_referrers === false ? "排除未配置" : "含未配置"}）。`
-    : "按各可见组织的引流归属配置统计。"
+  const organizationId = query.tab === "overview" ? "" : query.organization_id
+  const allOrganizations = query.tab === "overview" && !personalScope
+  const organizationReferralHint = "按各可见组织的引流归属配置统计。"
   const statisticsReady = !!metadata && scopeTypes.includes(query.tab === "overview" ? effectiveScope : "organization")
-    && (query.tab === "overview" ? personalScope || overviewOrganizations.length > 0 : !!teaOrganization && organizationId === teaOrganization.id)
+    && (query.tab === "overview" ? personalScope || metadata.organizations.length > 0 : !!teaOrganization && organizationId === teaOrganization.id)
   useEffect(() => {
     if (!teaOrganization) return
     setQuery(current => current.organization_id === teaOrganization.id ? current : { ...current, organization_id: teaOrganization.id })
@@ -826,6 +820,12 @@ export default function PrincipalPage() {
   const listTab: PrincipalQuery["tab"] = query.tab === "overview" && overviewGroup === "deals" ? "orders" : query.tab
   const { invite_view: invitationView, ...statisticsQuery } = query
   const showingInitiatedInvites = invitationView === "initiated"
+  const orderedIdentityItems = <T extends { key: string }>(data: PrincipalBreakdown | undefined, items: T[]): T[] => {
+    const ranks = new Map(data?.identity_order?.map((name, index) => [name, index]))
+    return [...items].sort((a, b) => Number(a.key === "未配置") - Number(b.key === "未配置")
+      || (ranks.get(a.key) ?? ranks.size) - (ranks.get(b.key) ?? ranks.size)
+      || a.key.localeCompare(b.key, "zh-CN"))
+  }
   const inviteFacetItems = (data: PrincipalBreakdown | undefined, prefix: "traffic" | "identity") => {
     const key = showingInitiatedInvites ? prefix : `booking_${prefix}` as const
     const items = data?.invite_filters?.[key] ?? []
@@ -835,7 +835,8 @@ export default function PrincipalPage() {
       .map(pick => pick.slice(prefix.length + 1))
       .filter(value => !known.has(value))
       .map(value => ({ key: value, label: value, count: 0 }))
-    return [...items, ...selectedWithNoMatches]
+    const options = [...items, ...selectedWithNoMatches]
+    return prefix === "identity" ? orderedIdentityItems(data, options) : options
   }
   // 当前面板里有哪些可选项（换范围后用来丢掉已经不存在的勾选）
   const availablePicks = (data: PrincipalResult) => {
@@ -868,18 +869,19 @@ export default function PrincipalPage() {
     } else if (overviewGroup === "invite") {
       for (const item of data.breakdown?.invite_inviters ?? []) values.add(`inviter:${item.key}`)
       for (const item of data.breakdown?.booking_inviters ?? []) values.add(`inviter:${item.key}`)
-      if (inviterScope && data.breakdown?.invite_filters) {
+      if (inviteIdentityScope && data.breakdown?.invite_filters) {
         for (const item of inviteFacetItems(data.breakdown, "traffic")) values.add(`traffic:${item.key}`)
         for (const item of inviteFacetItems(data.breakdown, "identity")) values.add(`identity:${item.key}`)
+        for (const pick of breakdownPicks) if (pickPrefix(pick) === "inviter") values.add(pick)
       } else {
         for (const item of data.breakdown?.invite_traffic ?? data.breakdown?.traffic ?? []) values.add(`traffic:${item.key}`)
       }
     }
     return values
   }
-  // 邀约视角的引流人参与分面统计，其他视角继续在汇总和明细阶段筛引流人。
-  const serverPicks = breakdownPicks.filter(value => (!value.startsWith("traffic:") || (overviewGroup === "invite" && inviterScope))
-    && (overviewGroup !== "invite" || !value.startsWith("inviter:")))
+  // 邀约筛选需要交叉计数，其他面板仍在汇总和明细阶段筛引流人。
+  const serverPicks = overviewGroup === "invite" && inviteIdentityScope ? breakdownPicks
+    : breakdownPicks.filter(value => !value.startsWith("traffic:") && (overviewGroup !== "invite" || !value.startsWith("inviter:")))
   const resultKey = JSON.stringify([statisticsQuery, scopeKey, listTab, overviewGroup, breakdownPicks, listView, sortBy, sortOrder])
   // 点「查询」时置 true：这一次请求要写进分析日志
   const logAnalysisRef = useRef(false)
@@ -1254,7 +1256,7 @@ export default function PrincipalPage() {
     }
     if (prefix === "teacher") return breakdown?.courses?.by_teacher.find(item => item.key === value)?.label ?? value
     if (prefix === "inviter") return [...(breakdown?.invite_inviters ?? []), ...(breakdown?.booking_inviters ?? [])].find(item => item.key === value)?.label ?? value
-    if (overviewGroup === "invite" && inviterScope && (prefix === "traffic" || prefix === "identity")) {
+    if (overviewGroup === "invite" && inviteIdentityScope && (prefix === "traffic" || prefix === "identity")) {
       return inviteFacetItems(breakdown, prefix).find(item => item.key === value)?.label ?? value
     }
     if (prefix === "traffic") return breakdown?.traffic?.find(item => item.key === value)?.label ?? value
@@ -1422,9 +1424,13 @@ export default function PrincipalPage() {
     [...items].sort((a, b) => Number((b.key ?? b.label) === "未配置") - Number((a.key ?? a.label) === "未配置"))
   if (overviewGroup === "invite") {
     const initiatedView = invitationView === "initiated"
-    const inviters = initiatedView
+    const inviters: { key: string; label: string; count: number }[] = initiatedView
       ? (breakdown?.invite_inviters ?? []).map(item => ({ ...item, count: item.initiated_count }))
-      : breakdown?.booking_inviters ?? []
+      : [...(breakdown?.booking_inviters ?? [])]
+    const selectedInviter = breakdownPicks.find(pick => pickPrefix(pick) === "inviter")?.slice("inviter:".length)
+    if (inviteIdentityScope && selectedInviter && !inviters.some(item => item.key === selectedInviter)) {
+      inviters.push({ key: selectedInviter, label: selectedInviter, count: 0 })
+    }
     if (!inviterScope && (!personalScope || supportsPersonViews || !initiatedView)) panelSelects.push({
       label: "邀约人", prefix: "inviter", placeholder: "全部",
       items: inviters.map(item => ({
@@ -1434,7 +1440,7 @@ export default function PrincipalPage() {
         muted: item.key === "未配置",
       })),
     })
-    if (inviterScope && breakdown?.invite_filters) {
+    if (inviteIdentityScope && breakdown?.invite_filters) {
       panelSelects.push({
         label: "引流人", prefix: "traffic", placeholder: "全部",
         items: unassignedFirst(inviteFacetItems(breakdown, "traffic")).map(item => ({
@@ -1445,7 +1451,7 @@ export default function PrincipalPage() {
         })),
       }, {
         label: "会员身份", prefix: "identity", placeholder: "全部", multi: true,
-        items: unassignedFirst(inviteFacetItems(breakdown, "identity")).map(item => ({
+        items: inviteFacetItems(breakdown, "identity").map(item => ({
           value: `identity:${item.key}`,
           label: item.label,
           text: `${item.count} 人`,
@@ -1478,12 +1484,14 @@ export default function PrincipalPage() {
     panelSelects.push({ label: "卡次状态", prefix: "card_status", placeholder: "全部", items: (breakdown?.traffic_filters?.card_status ?? []).map(item => ({ value: `card_status:${item.key}`, label: item.label, text: `${item.count} 人` })) })
     panelSelects.push({
       label: "会员身份", prefix: "identity", placeholder: "全部",
-      items: unassignedFirst((breakdown?.traffic_filters?.identity ?? []).map(item => ({
+      items: (handlerScope
+        ? orderedIdentityItems(breakdown, breakdown?.traffic_filters?.identity ?? [])
+        : unassignedFirst(breakdown?.traffic_filters?.identity ?? [])).map(item => ({
         value: `identity:${item.key}`,
         label: item.label,
         text: `${item.count} 人`,
         muted: item.key === "未配置",
-      }))),
+      })),
     })
     panelSelects.push(
       {
@@ -1693,7 +1701,7 @@ export default function PrincipalPage() {
     }
     return chips
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [breakdownPicks, breakdown, overviewGroup, invitationView, inviterScope, query.course_deal, showTrafficList])
+  }, [breakdownPicks, breakdown, overviewGroup, invitationView, inviteIdentityScope, query.course_deal, showTrafficList])
   // 参与者视图单独一套列宽（课程名 +40px、人员类型 -60px）
   const participantTableView = (query.tab === "courses" || (query.tab === "overview" && overviewGroup === "courses"))
     && query.course_view === "participant"
@@ -1982,16 +1990,6 @@ export default function PrincipalPage() {
                   onChange={updateOverviewScope}
                   buttonClassName="!h-7 !rounded-[4px] !border !border-[#dee0e3] !bg-white !px-2 !text-[11px] !shadow-none"
                 />}
-                {query.tab === "overview" && !personalScope && <SelectDropdown
-                  size="sm"
-                  className="w-[150px]"
-                  value={organizationId}
-                  disabled={!overviewOrganizations.length}
-                  options={[{ value: "", label: "全部组织" }, ...overviewOrganizations.map(item => ({ value: item.id, label: item.name }))]}
-                  placeholder="暂无可查看组织"
-                  onChange={value => { resetPanel(); setSortBy(""); setSortOrder("asc"); setOverviewOrganizationId(value) }}
-                  buttonClassName="!h-7 !rounded-[4px] !border !border-[#dee0e3] !bg-white !px-2 !text-[11px] !shadow-none"
-                />}
                 {personalScope ? <SelectDropdown
                   size="sm"
                   className="w-[180px]"
@@ -2222,7 +2220,7 @@ export default function PrincipalPage() {
           </p>
         </div>
       )}
-      {metadata && !personalScope && (query.tab === "overview" ? !overviewOrganizations.length : !teaOrganization) && (
+      {metadata && !personalScope && (query.tab === "overview" ? !metadata.organizations.length : !teaOrganization) && (
         <div className="mt-3 rounded-[4px] bg-[#f7f8fa] px-3 py-2">
           <p className="text-[12px] text-[#8f959e]">没有可查看的组织。请检查账号归属人与组织成员配置；同名归属人需先消除歧义。</p>
         </div>
